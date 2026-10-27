@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
@@ -125,7 +125,7 @@ def _clipboard_files():
     return out
 
 APP_TITLE = '发票打印助手'
-APP_VERSION = 'v4.2'
+APP_VERSION = 'v4.3'
 PRINT_DPI = 300    # 送打印机时页面渲染精度
 PDF_DPI = 200      # 导出 PDF 的精度(体积/清晰度折中)
 PREVIEW_DPI = 60   # 预览窗口精度
@@ -589,6 +589,8 @@ BUYER_RES = (
     re.compile(r'购买方[:：]?(.{2,40}?)(' + BUYER_STOP + ')'),
 )
 _BUYER_NOISE = '信销购码了之的及与等方'
+_BUYER_VALUE_NOISE = ('发票', '统一代码', '税号', '号码', '日期', '销售',
+                      '密码', '盖章', '税率', '价税', '金额', '合计')
 _ORG_SUFFIX = re.compile(
     r'(公司|企业|集团|中心|商行|经营部|门市部|厂|店|部|所|馆|院|'
     r'合作社|工作室|事务所|研究院)$')
@@ -641,13 +643,29 @@ def extract_buyer_from_lines(lines):
         if yc <= 0.40 and xc <= 0.62:      # 购买方信息框(左上区域)
             cands.append((yc, tc))
     cands.sort(key=lambda t: t[0])
-    for _yc, tc in cands:                   # 只认“名称:xxx”行——
+    for i, (_yc, tc) in enumerate(cands):   # 只认“名称:xxx”行——
         if '名称' in tc:                    # 支付截图的收款方行没有“名称”标签
             m = re.search(r'名称[:：]?(.+)', tc)
             if m:
                 v = _clean_buyer(m.group(1))
                 if 4 <= len(v) <= 40 and re.search(r'[一-鿿]', v):
                     return v
+            # 兜底1: 名称标签与值被 OCR 拆成两行 -> 取名称行的下一行
+            if i + 1 < len(cands):
+                v = _clean_buyer(cands[i + 1][1])
+                if 4 <= len(v) <= 40 and _ORG_SUFFIX.search(v):
+                    return v
+    # 兜底2: 区域内任意以组织后缀结尾的行(排除标题/税号等噪声行)
+    for _yc, tc in cands:
+        if '名称' in tc or any(k in tc for k in _BUYER_VALUE_NOISE):
+            continue
+        m = re.search(r'[一-鿿()（）A-Za-z0-9]{4,30}'
+                      r'(?:有限公司|股份有限公司|企业|集团|中心|商行|经营部|'
+                      r'合作社|工作室|事务所|厂|店|部|所|馆|院)', tc)
+        if m:
+            v = _clean_buyer(m.group(0))
+            if 4 <= len(v) <= 40:
+                return v
     return ''
 
 
@@ -890,33 +908,31 @@ def plan_sheets(items, opts):
     orig_idx = {id(it): k for k, it in enumerate(items)}
     sheets = []
     by_buyer = {}                       # 购买方 -> 当前所属纸张
+    unknown_key = '（未识别购买方）'      # 伪分组键: 未识别的互相合并
+
+    def group_key(it):
+        return it.buyer or unknown_key
 
     def new_sheet(anchor):
         s = {'items': [], 'buyers': set(), 'anchor': anchor}
         sheets.append(s)
         return s
 
-    unknown = []                        # 读不出购买方的发票: 每张独立成纸
     for it in items:                    # 1) 发票先落位(保持原顺序)
         if not it.is_invoice:
             continue
         if not it.buyer:
-            # OCR 未完成/失败: 先试文件名兜底; 仍没有则独立成纸,
-            # 绝不静默丢弃(曾经因此导致排版预览少一张发票)
-            it.buyer = _dzfp_filename_buyer(it.filename)
-            if not it.buyer:
-                unknown.append(it)
-                continue
-        s = by_buyer.get(it.buyer)
+            # OCR 未完成/失败: 先试文件名兜底; 仍读不出则归入"未识别"组
+            # (同批未识别的发票互相合并排版, 不再各自独立成页浪费纸张;
+            #  用户可双击列表行手动指定购买方)
+            it.buyer = it.buyer or _dzfp_filename_buyer(it.filename)
+        s = by_buyer.get(group_key(it))
         if s is not None and len(s['items']) >= slots_sheet:
             s = None                    # 该购买方的纸满了 → 另开一张
+        key = group_key(it)
         if s is None:
             s = new_sheet(orig_idx[id(it)])
-            by_buyer[it.buyer] = s
-        s['items'].append(it)
-
-    for it in unknown:                  # 未知购买方发票: 独占纸张(保守隔离)
-        s = new_sheet(orig_idx[id(it)])
+            by_buyer[key] = s
         s['items'].append(it)
 
     for it in items:                    # 2) 其余图片填空(优先就近)
@@ -1929,6 +1945,7 @@ class App:
         self.tree.bind('<Motion>', self.on_tree_motion)
         self.tree.bind('<Leave>', self.on_tree_leave)
         self.tree.bind('<MouseWheel>', self.on_tree_wheel)
+        self.tree.bind('<Double-1>', self._set_buyer_dbl)     # 双击行: 手动设置购买方
         self.tree.bind('<<TreeviewSelect>>', self.on_tree_select)
 
 
@@ -2541,6 +2558,41 @@ class App:
 
     # ---------------- 发票购买方后台识别
 
+    def _set_buyer_dbl(self, _e=None):
+        """双击列表行: 手动设置/清除购买方(组行=整组, 子行=该张)。
+        用于 OCR 识别失败时人工指定, 避免同公司发票被隔离拆页"""
+        iid = self.tree.focus()
+        if iid in self.runs_map:
+            st, en = self.runs_map[iid]
+            targets = self.items[st:en]
+            kind = '整组'
+        elif iid in self.iid_map:
+            targets = [self.items[self.iid_map[iid]]]
+            kind = '该张'
+        else:
+            return
+        cur = targets[0].buyer
+        if cur == OCR_FAIL:
+            cur = ''
+        v = simpledialog.askstring(
+            '设置购买方',
+            '输入%s发票的购买方名称(留空并确定 = 清除, 同名发票会排到同一张纸):'
+            % kind, initialvalue=cur, parent=self.root)
+        if v is None:
+            return
+        self._apply_buyer(targets, v.strip())
+
+    def _apply_buyer(self, targets, buyer):
+        """手动设置购买方并刷新列表"""
+        for it in targets:
+            it.buyer = buyer
+        self.rebuild_tree()
+        self.refresh_summary()
+        if buyer:
+            self._status('已设置购买方: %s (排版将按此分组)' % buyer[:16])
+        else:
+            self._status('已清除购买方')
+
     def start_ocr_backfill(self):
         """按统一模板规则后台识别购买方:
         发票粘在“发票详情”列内 -> 识别该发票图片;
@@ -2631,8 +2683,11 @@ class App:
                 status('开票主体读取失败 (%d/%d) ...' % (done, total))
         self._ocr_running = False
         if not disabled:
-            status('购买方识别完成' if found_any
-                   else '购买方识别完成(未在发票中找到购买方)')
+            left = sum(1 for x in self.items
+                       if x.is_invoice and not x.buyer)
+            tail = ('; %d 张未能识别, 可双击列表行手动指定' % left) if left else ''
+            status('购买方识别完成' + tail if found_any
+                   else '购买方识别完成(未在发票中找到购买方)' + tail)
 
         def refresh():
             try:
