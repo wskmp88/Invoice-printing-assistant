@@ -77,7 +77,7 @@ jobs:
           rc=0
           python -m PyInstaller --noconfirm --clean --windowed \
             --name "发票打印助手" \
-            --bundle-identifier "com.wskmp88.fapiao-assistant" \
+            --osx-bundle-identifier "com.wskmp88.fapiao-assistant" \
             --codesign-identity - \
             --add-data "src/备用金报销模版.xlsx:." \
             --add-data "assets/NotoSansSC-Regular.otf:." \

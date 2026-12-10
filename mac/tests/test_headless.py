@@ -222,7 +222,8 @@ def test_ocr(ip, ocr_bin):
                 for p in lines), '%d~%d 行示例 %s' % (0, len(lines) - 1,
                                                    {k: lines[0][k] for k in 'xywh'}),
               required)
-        if not required and got != want:
+        # 没识别对就把逐行结果打出来(打包日志里直接能看到 OCR 读成了什么, 免得再跑一轮)
+        if got != want:
             H = max(p['y'] + p['h'] for p in lines) or 1
             W = max(p['x'] + p['w'] for p in lines) or 1
             for p in sorted(lines, key=lambda p: p['y']):
