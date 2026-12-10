@@ -44,8 +44,10 @@ int main(int argc, const char *argv[]) {
         CGFloat W = 0, H = 0;
         CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
         if (props) {
-            CFNumberRef w = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
-            CFNumberRef h = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            CFNumberRef w = (CFNumberRef)CFDictionaryGetValue(
+                props, kCGImagePropertyPixelWidth);
+            CFNumberRef h = (CFNumberRef)CFDictionaryGetValue(
+                props, kCGImagePropertyPixelHeight);
             if (w) CFNumberGetValue(w, kCFNumberCGFloatType, &W);
             if (h) CFNumberGetValue(h, kCFNumberCGFloatType, &H);
             CFRelease(props);
@@ -91,8 +93,9 @@ int main(int argc, const char *argv[]) {
 
         NSMutableArray *out = [NSMutableArray array];
         for (VNRecognizedTextObservation *obs in req.results) {
-            if (obs.topCandidates(1).count == 0) continue;
-            NSString *t = obs.topCandidates(1)[0].string;
+            NSArray<VNRecognizedText *> *top = [obs topCandidates:1];
+            if (top.count == 0) continue;
+            NSString *t = top[0].string;
             t = [t stringByTrimmingCharactersInSet:
                  [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (t.length == 0) continue;
