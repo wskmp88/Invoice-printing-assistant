@@ -102,27 +102,64 @@ jobs:
           cp "$T/发票打印助手_自检.txt" "mac/report-selftest-${{ matrix.arch }}.txt"
           exit $rc
 
-      - name: 起一台虚拟打印机(验证打印通道, 不出纸)
+      - name: 起一台假打印机(验证打印通道, 不出纸)
         id: cups
         run: |
-          IPPVE=/usr/libexec/cups/daemon/ippeveprinter
-          if [ ! -x "$IPPVE" ]; then
-            echo "::warning::系统没有 ippeveprinter, 跳过打印通道测试"
-            exit 0
-          fi
-          mkdir -p mac/cups_out
-          ( cd mac/cups_out && "$IPPVE" -k "FP_Test_Printer" > ../ippeve.log 2>&1 & )
+          # GitHub 的 Mac 上没有 ippeveprinter, 改用更朴素的办法:
+          # 在 127.0.0.1:9100 起一个"收到什么存什么"的监听器, 建一个 socket:// 原始队列指向它。
+          # App 的 lp 会走完整 CUPS 流程, 最后把 PDF 字节送进监听器, 由此验证打印链路。
+          sudo launchctl kickstart -kp system/org.cups.cupsd 2>/dev/null || true
           sleep 2
-          for uri in "ipp://127.0.0.1:8632/ipp/print" "ipp://localhost:8632/ipp/print" "ipp://$(hostname):8632/ipp/print"; do
-            if sudo lpadmin -p FPTestQueue -E -m everywhere -v "$uri" 2>&1; then
+          lpstat -r 2>&1 || true
+          mkdir -p mac/cups_out
+          cat > mac/fake_printer.py <<'PYEOF'
+          import socket, sys, os, threading
+          out = sys.argv[1]
+          os.makedirs(out, exist_ok=True)
+          n = 0
+          srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(('127.0.0.1', 9100))
+          srv.listen(8)
+          print('fake printer listening on 127.0.0.1:9100, saving to', out, flush=True)
+          def handle(conn):
+              global n
+              buf = b''
+              while True:
+                  chunk = conn.recv(65536)
+                  if not chunk:
+                      break
+                  buf += chunk
+              if buf:
+                  n += 1
+                  path = os.path.join(out, 'job-%d.prn' % n)
+                  with open(path, 'wb') as f:
+                      f.write(buf)
+                  print('saved %s (%d bytes, head=%r)' % (path, len(buf), buf[:8]), flush=True)
+          while True:
+              conn, _ = srv.accept()
+              threading.Thread(target=handle, args=(conn,), daemon=True).start()
+          PYEOF
+          ( python3 mac/fake_printer.py "$PWD/mac/cups_out" > mac/fake_printer.log 2>&1 & )
+          sleep 1
+          ok=0
+          for uri in "socket://127.0.0.1:9100" "socket://localhost:9100"; do
+            if sudo lpadmin -p FPTestQueue -E -m raw -v "$uri" 2>&1; then
+              ok=1
               echo "printer=FPTestQueue" >> "$GITHUB_OUTPUT"
               echo "测试打印队列已建好: $uri"
               break
             fi
           done
+          if [ "$ok" != 1 ]; then
+            echo "::warning::CUPS 原始队列建不起来, 跳过打印通道测试"
+            lpstat -p -d 2>&1 || true
+            exit 0
+          fi
+          sudo lpoptions -d FPTestQueue 2>&1 || true
           lpstat -p -d 2>&1 || true
-          echo "--- 队列选项 ---"
-          lpoptions -p FPTestQueue -l 2>&1 | head -n 25 || true
+          echo "--- 队列选项(原始队列应为空) ---"
+          lpoptions -p FPTestQueue -l 2>&1 | head -n 10 || true
 
       - name: 打包后界面冒烟 (--smoke)
         env:
@@ -137,23 +174,33 @@ jobs:
           cp "$T/发票打印助手_冒烟.txt" "mac/report-smoke-${{ matrix.arch }}.txt"
           if [ -n "$FP_SMOKE_PRINTER" ]; then
             echo "--- 等打印任务走完 CUPS 流水线 ---"
-            sleep 20
+            for i in $(seq 1 12); do
+              [ "$(ls -A mac/cups_out 2>/dev/null | wc -l | tr -d ' ')" -ge 2 ] && break
+              sleep 5
+            done
             lpstat -o 2>&1 || true
-            echo "--- 虚拟打印机收到的文件 ---"
+            echo "--- 假打印机收到的文件 ---"
             ls -la mac/cups_out
-            if [ -z "$(ls -A mac/cups_out 2>/dev/null)" ]; then
-              echo "::error::打印任务提交了, 但虚拟打印机没有收到文件"
-              tail -n 20 mac/ippeve.log 2>/dev/null || true
+            cat mac/fake_printer.log 2>/dev/null || true
+            n=$(ls mac/cups_out 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$n" -lt 2 ]; then
+              echo "::error::打印任务提交了, 但假打印机只收到 $n 个文件(应为 2: 彩色单面 + 黑白双面)"
               rc=1
+            else
+              for f in mac/cups_out/*.prn; do
+                head=$(head -c 5 "$f")
+                echo "$f 开头: $head"
+                if [ "$head" != "%PDF-" ]; then echo "::error::$f 不是 PDF"; rc=1; fi
+              done
             fi
           fi
           exit $rc
 
-      - name: 收尾(撤掉虚拟打印机)
+      - name: 收尾(撤掉假打印机)
         if: always()
         run: |
           sudo lpadmin -x FPTestQueue 2>/dev/null || true
-          pkill -f ippeveprinter 2>/dev/null || true
+          pkill -f fake_printer.py 2>/dev/null || true
 
       - name: 签名校验
         run: |
@@ -201,7 +248,7 @@ jobs:
           path: |
             mac/report-*.txt
             mac/build/pyinstaller.log
-            mac/ippeve.log
+            mac/fake_printer.log
           if-no-files-found: ignore
 
   release:
@@ -219,6 +266,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$GITHUB_RUN_ID" -n mac-arm64 -n mac-x64 -D out
+          # gh 会按 artifact 名建子目录(out/mac-arm64/、out/mac-x64/), 拍平到 out/
+          find out -type f \( -name '*.dmg' -o -name '*.app.zip' \) -exec mv -f {} out/ \;
+          find out -mindepth 1 -type d -empty -delete
           ls -la out
 
       - name: 发布
@@ -254,7 +304,8 @@ jobs:
           - 购买方识别用的是 macOS 自带的文字识别,需要 macOS 13 或更高版本;识别不出的可双击列表行手动指定
 
           ## 本次构建的自检结果
-          两种芯片的机器上都完成了:逻辑自测、文字识别实测、打包后自检、界面全流程冒烟(导入 Excel/图片/PDF → 识别购买方 → 按购买方隔离排版 → 预览与手动旋转 → 导出 PDF → 向虚拟打印机出单)。
+          两种芯片的机器上都完成了:逻辑自测、文字识别实测、打包后自检、界面全流程冒烟(导入 Excel/图片/PDF → 识别购买方 → 按购买方隔离排版 → 预览与手动旋转 → 导出 PDF → 向测试打印队列发送彩色单面与黑白双面任务并收到 PDF 输出)。
+          打印链路验证到「CUPS 接受任务并产出打印数据」为止;真实打印机出纸请在自己的打印机上首次使用时确认。
           EOF
           sed -i.bak "s/__VERSION__/$VERSION/g" notes.md
           # 先删旧 release 和同名 tag, 保证 tag 指向这次的提交
