@@ -105,9 +105,11 @@ jobs:
       - name: 起一台假打印机(验证打印通道, 不出纸)
         id: cups
         run: |
-          # GitHub 的 Mac 上没有 ippeveprinter, 改用更朴素的办法:
-          # 在 127.0.0.1:9100 起一个"收到什么存什么"的监听器, 建一个 socket:// 原始队列指向它。
-          # App 的 lp 会走完整 CUPS 流程, 最后把 PDF 字节送进监听器, 由此验证打印链路。
+          # GitHub 的 Mac 上没有 ippeveprinter, 且新版 macOS 的 lpadmin 已不支持 -m raw
+          # (日志实录: "Raw queues are no longer supported on macOS")。
+          # 办法: 在 127.0.0.1:9100 起一个"收到什么存什么"的监听器, 建一个带 generic
+          # PostScript 驱动的 socket:// 队列指向它。App 的 lp 走完整 CUPS 流程
+          # (PDF 被过滤成 PostScript), 最后打印数据落到监听器, 由此验证打印链路。
           sudo launchctl kickstart -kp system/org.cups.cupsd 2>/dev/null || true
           sleep 2
           lpstat -r 2>&1 || true
@@ -142,23 +144,31 @@ jobs:
           PYEOF
           ( python3 mac/fake_printer.py "$PWD/mac/cups_out" > mac/fake_printer.log 2>&1 & )
           sleep 1
+          # 选驱动: macOS 自带的 generic PostScript; 找不到就用 lpinfo 列出的第一个非 everywhere 驱动
+          DRIVER=drv:///sample.drv/generic.ppd
+          if ! lpinfo -m 2>/dev/null | grep -q "^$DRIVER "; then
+            DRIVER=$(lpinfo -m 2>/dev/null | awk '$1 ~ /^drv:\/\// && $1 !~ /everywhere/ {print $1; exit}')
+          fi
+          echo "使用驱动: ${DRIVER:-<一个都没有>}"
           ok=0
-          for uri in "socket://127.0.0.1:9100" "socket://localhost:9100"; do
-            if sudo lpadmin -p FPTestQueue -E -m raw -v "$uri" 2>&1; then
-              ok=1
-              echo "printer=FPTestQueue" >> "$GITHUB_OUTPUT"
-              echo "测试打印队列已建好: $uri"
-              break
-            fi
-          done
+          if [ -n "$DRIVER" ]; then
+            for uri in "socket://127.0.0.1:9100" "socket://localhost:9100"; do
+              if sudo lpadmin -p FPTestQueue -E -m "$DRIVER" -v "$uri" 2>&1; then
+                ok=1
+                echo "printer=FPTestQueue" >> "$GITHUB_OUTPUT"
+                echo "测试打印队列已建好: $uri (驱动 $DRIVER)"
+                break
+              fi
+            done
+          fi
           if [ "$ok" != 1 ]; then
-            echo "::warning::CUPS 原始队列建不起来, 跳过打印通道测试"
+            echo "::warning::CUPS 测试队列建不起来(无可用驱动), 跳过打印通道测试"
             lpstat -p -d 2>&1 || true
             exit 0
           fi
           sudo lpoptions -d FPTestQueue 2>&1 || true
           lpstat -p -d 2>&1 || true
-          echo "--- 队列选项(原始队列应为空) ---"
+          echo "--- 队列选项 ---"
           lpoptions -p FPTestQueue -l 2>&1 | head -n 10 || true
 
       - name: 打包后界面冒烟 (--smoke)
@@ -190,7 +200,11 @@ jobs:
               for f in mac/cups_out/*.prn; do
                 head=$(head -c 5 "$f")
                 echo "$f 开头: $head"
-                if [ "$head" != "%PDF-" ]; then echo "::error::$f 不是 PDF"; rc=1; fi
+                # generic PostScript 驱动会把 PDF 过滤成 PostScript; 也接受原样 PDF
+                if [ "$head" != "%PDF-" ] && [ "$head" != "%!PS " ]; then
+                  echo "::error::$f 既不是 PDF 也不是 PostScript"
+                  rc=1
+                fi
               done
             fi
           fi
