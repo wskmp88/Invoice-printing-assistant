@@ -69,11 +69,27 @@
   </div>
 
   <div class="card">
-    <h2>⬇️ 下载安装（电脑端）</h2>
+    <h2>⬇️ 下载安装（Windows 电脑）</h2>
     <a class="btn" id="dlExe" href="fapiao-assistant.exe" download="发票打印助手.exe">下载发票打印助手 v4.3</a>
     <p class="hint">
       • 免安装绿色版：下载后<b>双击即可运行</b>，无需安装 Python 或其他环境<br>
       • 建议保存到 <b>D:\Tools\发票打印助手\</b> 等固定目录，方便日后更新
+    </p>
+  </div>
+
+  <div class="card" id="macCard" style="display:none">
+    <h2>🍎 下载安装（Mac 电脑）</h2>
+    <p class="hint" style="margin-bottom:10px">
+      怎么选：点屏幕左上角的苹果菜单 →「关于本机」，看<b>「芯片」</b>一栏。
+    </p>
+    <a class="btn" id="dlMacArm" href="fapiao-assistant-mac-arm64.dmg" download="发票打印助手-Mac(Apple芯片).dmg" style="display:none">Apple 芯片（M1 / M2 / M3 / M4）</a>
+    <a class="btn sec" id="dlMacIntel" href="fapiao-assistant-mac-x64.dmg" download="发票打印助手-Mac(Intel).dmg" style="display:none">Intel 处理器</a>
+    <p class="hint">
+      • 打开下载的文件，把「发票打印助手」拖进 <b>Applications（应用程序）</b><br>
+      • <b>第一次打开</b>会被系统拦一次（软件没有苹果签名，属正常）：在「系统设置」→「隐私与安全性」
+      拉到最下面点「仍要打开」；macOS 14 及以前：在「应用程序」里右键点它 →「打开」<br>
+      • 系统询问是否允许访问「文稿 / 下载 / 桌面」时请点「好」<br>
+      • Mac 版暂不支持 .xls 老格式和 Ctrl+V 粘贴导入，文件请拖进窗口
     </p>
   </div>
 
@@ -185,6 +201,19 @@
       });
     }
   }).catch(function () { /* 无 version.json 时使用页面内置信息 */ });
+
+  // Mac 版安装包: 门户目录里放了哪个就显示哪个(用 HEAD 请求探测; 一个都没放则整块不显示)
+  // 文件名: fapiao-assistant-mac-arm64.dmg(Apple 芯片) / fapiao-assistant-mac-x64.dmg(Intel)
+  // 来源: 仓库 Release "mac-latest" → Actions 页面 build-mac 手动打包
+  [['dlMacArm', 'fapiao-assistant-mac-arm64.dmg'],
+   ['dlMacIntel', 'fapiao-assistant-mac-x64.dmg']].forEach(function (p) {
+    fetch(p[1], { method: 'HEAD' }).then(function (r) {
+      if (r.ok) {
+        document.getElementById(p[0]).style.display = 'block';
+        document.getElementById('macCard').style.display = 'block';
+      }
+    }).catch(function () { /* 没有 Mac 安装包 */ });
+  });
 </script>
 
 </body>
