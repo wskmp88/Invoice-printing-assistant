@@ -11,3 +11,7 @@ mac/cups_out/
 mac/ippeve.log
 mac/report-*.txt
 .DS_Store
+
+# Mac 安装包放进门户目录用于部署, 但不进 git(太大; 从 Release mac-latest 下载后放进来)
+fapiao-assistant-mac-*.dmg
+fapiao-assistant-mac-*.app.zip
