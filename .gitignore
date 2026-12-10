@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# macOS 打包的中间产物与本机运行痕迹
+mac/build/
+mac/dist/
+mac/out/
+mac/dmgroot/
+mac/cups_out/
+mac/ippeve.log
+mac/report-*.txt
+.DS_Store

@@ -1,0 +1,80 @@
+# macOS 版说明（给维护者）
+
+Mac 版和 Windows 版是**同一份源码** `mac/src/invoice_printer.py`（与主目录的
+`invoice_printer.py` 保持完全一致），差异都用 `IS_MAC` 分流。本文档只讲 Mac 特有的部分。
+
+## 怎么打包
+
+仓库 **Actions → build-mac → Run workflow**。跑完后在 Release `mac-latest` 下载：
+
+| 文件 | 给谁用 |
+|---|---|
+| `fapiao-assistant-mac-arm64.dmg` | Apple 芯片（M1/M2/M3/M4） |
+| `fapiao-assistant-mac-x64.dmg` | Intel 处理器 |
+
+这台机器是 Windows，打不了 Mac 包，所以整个构建在 GitHub 的 macOS 机器上完成，
+**打完包会在这台 Mac 上真实运行一遍自检，全部通过才发布**（见下文）。
+
+> runner 标签只能用 `macos-15` / `macos-15-intel`。`macos-13` 已经下线，
+> 用了会一直排队、等不到机器（2026-10-16 那三次构建就是因此被取消的）。
+
+## Mac 特有的三块
+
+### 1. 购买方识别：`src/ocr_lines.m`
+
+Windows 用系统自带的 Windows.Media.Ocr；macOS 没有它，改用系统自带的
+**Vision 框架**（「实况文本」用的那套引擎）。`ocr_lines.m` 是一个约 120 行的
+Objective-C 小工具，打包时用 `xcrun clang` 编译，塞进 `.app`：
+
+- 离线、不需要联网，不依赖任何第三方库
+- 输出与 Windows OCR 同构的 JSON（`t/x/y/w/h`），所以**提取购买方的逻辑两边共用**
+- 需要 macOS 13+（更早的系统不支持中文识别，工具用退出码 5 报告，程序按「无 OCR」处理）
+
+### 2. 中文字体：`assets/NotoSansSC-Regular.otf`
+
+`get_font()` 原来只找 Windows 的微软雅黑，Mac 上找不到就退回 PIL 默认字体，
+打印出来的「名称/用途/金额/购买方」标签全是方框。现在内置一份开源的
+Noto Sans SC（SIL OFL 授权，见同目录 `LICENSE-NotoSansSC.txt`），并加了一道
+「画得出汉字、且不是占位框」的检查（`_font_ok`），任何字体要先过这道检查才会被采用。
+
+### 3. 打印：CUPS
+
+`lp` / `lpstat` / `lpoptions`。与原来相比：命令用绝对路径（图形界面程序的 PATH
+可能不含 `/usr/bin`）、打印机名带空格也能解析、发任务前先查打印机是否支持双面
+（不支持就不发 `sides` 选项并提示用户）、打印机拒收附加选项时去掉选项重发一次。
+
+## 每次打包自动跑的检查
+
+| 检查 | 在哪跑 | 测什么 |
+|---|---|---|
+| `tests/test_headless.py` | 打包前 | 购买方提取、Excel/WPS 图片提取、排版与隔离、字体 |
+| `tests/test_headless.py --ocr-bin …` | 打包前 | 用夹具发票实测 Vision OCR → 购买方全链路 |
+| `<App> --selftest` | 打包后 | 包内的依赖、模板、中文字体、OCR 工具是否真的能用 |
+| `<App> --smoke` | 打包后 | 真实启动界面走一遍：导入 → 识别 → 排版 → 预览/旋转 → 导出 PDF → 向虚拟打印机出单 |
+
+夹具在 `tests/fixtures/`，全部是程序画的假发票（`python tests/make_fixtures.py` 重新生成），
+**不含任何真实报销数据**——仓库是公开的，不要把真实发票放进来。
+
+## 远程排查用得上的命令
+
+在用户 Mac 的「终端」里执行（路径按实际安装位置）：
+
+```bash
+# 看依赖 / 字体 / OCR / 打印机是否正常，结果写在临时目录的《发票打印助手_自检.txt》
+"/Applications/发票打印助手.app/Contents/MacOS/发票打印助手" --selftest
+
+# 某张发票识别不出购买方时：输出逐行 OCR 结果到图片旁边的《xxx.ocr.txt》
+"/Applications/发票打印助手.app/Contents/MacOS/发票打印助手" --ocr-debug /路径/发票.png
+```
+
+`--ocr-debug` 的结果能分清是「OCR 没读对」还是「提取规则没覆盖到」。
+
+## 已知限制
+
+- **没有苹果开发者证书**：用户首次打开要手动放行一次（见 `dmg/使用说明.txt`）。
+  要彻底免掉这一步需要加入 Apple Developer Program 并做签名 + 公证。
+- **不支持** `.xls` 自动转换、Ctrl+V 粘贴导入。
+- **手机拍照的发票**识别率取决于 OCR 对照片的容忍度；识别不出的会标「开票主体读取失败」，
+  双击列表行手动指定即可。
+- 自动化测试用的是程序画的发票。**真实报销单的效果需要在一台真 Mac 上用真实文件试一次**，
+  尤其是打印（流水线里的打印测试出不了纸）。

@@ -18,6 +18,7 @@ import json
 import base64
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -70,9 +71,14 @@ except Exception:
 
 DND_LOG_FILE = os.path.join(tempfile.gettempdir(), '发票打印助手_拖放日志.txt')
 
-# 平台标识: Windows 全功能; macOS 走 CUPS 打印, OCR/剪贴板/COM 部分能力受限
+# 平台标识: Windows 全功能; macOS 走 CUPS 打印 + 系统 Vision OCR, 剪贴板/COM 能力受限
 IS_MAC = (sys.platform == 'darwin')
 IS_WIN = (os.name == 'nt')
+
+
+def _cups_tool(name):
+    """macOS 的 CUPS 命令行工具路径(图形界面程序的 PATH 可能不含 /usr/bin)"""
+    return shutil.which(name) or '/usr/bin/' + name
 
 
 def _dnd_log(msg):
@@ -187,6 +193,27 @@ def embedded_template_path():
     for c in candidates:
         if os.path.isfile(c):
             return c
+    return None
+
+BUNDLED_FONT = 'NotoSansSC-Regular.otf'   # macOS 打包时内置的开源中文字体(SIL OFL 授权)
+MAC_OCR_BIN = 'ocr_lines'                 # macOS 内置的 OCR 小工具(系统 Vision 框架)
+
+
+def _resource_path(name):
+    """随程序分发的资源文件路径: 打包后在 sys._MEIPASS;
+    源码运行时到源码附近的 assets/、build/ 目录找。找不到返回 None"""
+    cands = []
+    base = getattr(sys, '_MEIPASS', '')
+    if base:
+        cands.append(os.path.join(base, name))
+    here = app_dir()
+    cands += [os.path.join(here, name), os.path.join(here, 'assets', name),
+              os.path.join(here, 'build', name),
+              os.path.join(here, os.pardir, 'assets', name),
+              os.path.join(here, os.pardir, 'build', name)]
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.normpath(c)
     return None
 
 # ---------------------------------------------------------------- OPC(xlsx) 解析
@@ -541,10 +568,92 @@ if ($engine) {
 _ocr_ps1_path = None
 
 
+def _mac_ocr_bin():
+    """macOS 内置 OCR 小工具(Vision 框架)的路径; 没有则返回 None。
+    环境变量 INVOICE_OCR_BIN 可强制指定(自测用)"""
+    env = os.environ.get('INVOICE_OCR_BIN')
+    if env and os.path.isfile(env):
+        return env
+    return _resource_path(MAC_OCR_BIN)
+
+
+def ocr_available():
+    """本机的系统 OCR 是否可用(购买方自动识别依赖它)。
+    不可用时购买方需手动指定(双击列表行), 不影响打印"""
+    if IS_MAC:
+        return _mac_ocr_bin() is not None
+    return os.name == 'nt'
+
+
+def _ocr_jpeg(data, max_side=2400):
+    """送 OCR 前的预处理: 用 Pillow 解码后统一转成长边不超过 max_side 的 JPEG。
+    Excel 里的图片格式五花八门(EMF/WMF/TIFF/HEIC...), 系统 OCR 未必都能直接读;
+    顺带限制尺寸加快识别。解码失败返回 None(调用方把原始字节原样交给系统再试)"""
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        if im.mode in ('RGBA', 'LA', 'P'):
+            im = im.convert('RGBA')
+            bg = Image.new('RGB', im.size, (255, 255, 255))
+            bg.paste(im, mask=im.getchannel('A'))
+            im = bg
+        elif im.mode != 'RGB':
+            im = im.convert('RGB')
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format='JPEG', quality=92)
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
+def _mac_ocr_image_lines(data, ext='.png', timeout=30):
+    """macOS: 调内置 ocr_lines(系统 Vision 框架, 支持中文, 离线)。
+    输出结构与 Windows OCR 一致, 后续提取逻辑两边通用"""
+    binp = _mac_ocr_bin()
+    if not binp:
+        return []
+    blob = _ocr_jpeg(data)
+    suffix = '.jpg'
+    if blob is None:
+        blob, suffix = data, (ext or '.jpg')
+    fd, img = tempfile.mkstemp(suffix=suffix)
+    r = None
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(blob)
+        try:
+            if not os.access(binp, os.X_OK):     # 个别拷贝方式会丢可执行位
+                os.chmod(binp, 0o755)
+        except OSError:
+            pass
+        r = subprocess.run([binp, img], capture_output=True, timeout=timeout)
+    except Exception:
+        return []
+    finally:
+        try:
+            os.remove(img)
+        except OSError:
+            pass
+    if r.returncode != 0:        # 5 = 系统不支持中文识别; 其余为图片/识别错误
+        return []
+    try:
+        parsed = json.loads(r.stdout.decode('utf-8', 'ignore') or '[]')
+    except ValueError:
+        return []
+    if isinstance(parsed, dict):
+        parsed = [parsed]
+    return [p for p in parsed if isinstance(p, dict) and p.get('t')]
+
+
 def ocr_image_lines(data, ext='.png', timeout=30):
-    """用 Windows 自带 OCR 识别图片, 返回带坐标的行列表
-    [{'t': 文本, 'x','y','w','h': 像素框}], 失败返回 []"""
+    """用系统自带 OCR 识别图片, 返回带坐标的行列表
+    [{'t': 文本, 'x','y','w','h': 像素框}], 失败返回 []。
+    Windows 走 Windows.Media.Ocr(PowerShell); macOS 走内置 ocr_lines(Vision 框架)"""
     global _ocr_ps1_path
+    if IS_MAC:
+        return _mac_ocr_image_lines(data, ext, timeout)
     if os.name != 'nt':
         return []
     try:
@@ -641,9 +750,11 @@ def extract_buyer_from_lines(lines):
         xc = (p['x'] + p['w'] / 2) / W
         yc = (p['y'] + p['h'] / 2) / H
         if yc <= 0.40 and xc <= 0.62:      # 购买方信息框(左上区域)
-            cands.append((yc, tc))
-    cands.sort(key=lambda t: t[0])
-    for i, (_yc, tc) in enumerate(cands):   # 只认“名称:xxx”行——
+            cands.append((yc, xc, tc))
+    # 阅读顺序: 先按行, 同一行先左后右。购买方在左、销售方在右, 同一行两行的高度
+    # 只差一两个像素 —— 行高按 1.2% 分档后再比左右, 免得销售方被排到购买方前面
+    cands.sort(key=lambda t: (int(t[0] / 0.012), t[1]))
+    for i, (_yc, _xc, tc) in enumerate(cands):   # 只认“名称:xxx”行——
         if '名称' in tc:                    # 支付截图的收款方行没有“名称”标签
             m = re.search(r'名称[:：]?(.+)', tc)
             if m:
@@ -652,11 +763,11 @@ def extract_buyer_from_lines(lines):
                     return v
             # 兜底1: 名称标签与值被 OCR 拆成两行 -> 取名称行的下一行
             if i + 1 < len(cands):
-                v = _clean_buyer(cands[i + 1][1])
+                v = _clean_buyer(cands[i + 1][2])
                 if 4 <= len(v) <= 40 and _ORG_SUFFIX.search(v):
                     return v
     # 兜底2: 区域内任意以组织后缀结尾的行(排除标题/税号等噪声行)
-    for _yc, tc in cands:
+    for _yc, _xc, tc in cands:
         if '名称' in tc or any(k in tc for k in _BUYER_VALUE_NOISE):
             continue
         m = re.search(r'[一-鿿()（）A-Za-z0-9]{4,30}'
@@ -838,16 +949,53 @@ def load_pil_image(data, filename):
 _font_cache = {}
 
 
+def _font_files():
+    """候选字体文件(按优先级)。
+    Windows: 微软雅黑 → 黑体 → 宋体;
+    macOS: 内置 Noto Sans SC → 系统自带的中文字体"""
+    cands = []
+    if IS_WIN:
+        cands += ['C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simhei.ttf',
+                  'C:/Windows/Fonts/simsun.ttc']
+    else:
+        bundled = _resource_path(BUNDLED_FONT)
+        if bundled:
+            cands.append(bundled)
+        cands += ['/System/Library/Fonts/PingFang.ttc',
+                  '/System/Library/Fonts/STHeiti Medium.ttc',
+                  '/System/Library/Fonts/Hiragino Sans GB.ttc',
+                  '/System/Library/Fonts/Supplemental/Songti.ttc',
+                  '/Library/Fonts/Arial Unicode.ttf']
+    return cands
+
+
+def _glyph_bytes(f, ch):
+    im = Image.new('L', (96, 96), 0)
+    ImageDraw.Draw(im).text((12, 12), ch, font=f, fill=255)
+    return im.tobytes()
+
+
+def _font_ok(f):
+    """字体画得出中文: “发”字非空白, 且与缺字时的占位框(.notdef)不同。
+    PIL 默认字体不含汉字, 直接用的话打印出来的标签全是方框"""
+    try:
+        g = _glyph_bytes(f, '发')
+        return any(g) and g != _glyph_bytes(f, '\u0378')
+    except Exception:
+        return False
+
+
 def get_font(size):
     if size not in _font_cache:
         f = None
-        for p in ('C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/simhei.ttf',
-                  'C:/Windows/Fonts/simsun.ttc'):
+        for p in _font_files():
             try:
-                f = ImageFont.truetype(p, size)
-                break
+                cand = ImageFont.truetype(p, size)
             except Exception:
                 continue
+            if _font_ok(cand):
+                f = cand
+                break
         _font_cache[size] = f or ImageFont.load_default()
     return _font_cache[size]
 
@@ -1167,17 +1315,24 @@ def _winspool_enum_printers(diag, add):
 
 
 def list_printers():
-    """枚举打印机: 打印 API 优先, 注册表兜底; 全空时写诊断日志"""
+    """枚举打印机: Win=打印 API 优先, 注册表兜底(全空时写诊断日志); mac=CUPS(lpstat)"""
     if IS_MAC:
         out = []
         try:
-            r = subprocess.run(['lpstat', '-p'], capture_output=True,
-                               text=True, timeout=10)
+            r = subprocess.run([_cups_tool('lpstat'), '-p'],
+                               capture_output=True, text=True, encoding='utf-8',
+                               errors='replace', timeout=15)
             for ln in (r.stdout or '').splitlines():
-                if ln.startswith('printer '):
-                    name = ln[8:].split()[0].rstrip(':')
-                    if name and name not in out:
-                        out.append(name)
+                if not ln.startswith('printer '):
+                    continue
+                # 行格式: printer <名称> is idle. ... / printer <名称> now printing x-1.
+                # 名称可能带空格: 按状态词截断, 而不是取第一个词
+                m = re.match(r'printer (.+?) (?:is|now|processing|disabled|'
+                             r'rejecting|stopped|aborted|pending|idle)\b', ln)
+                name = (m.group(1) if m else ln[8:].split()[0])
+                name = name.strip().rstrip(':')
+                if name and name not in out:
+                    out.append(name)
         except Exception:
             pass
         return out
@@ -1250,8 +1405,9 @@ def default_printer():
     """读系统默认打印机 (Win=ctypes, mac=CUPS)"""
     if IS_MAC:
         try:
-            r = subprocess.run(['lpstat', '-d'], capture_output=True,
-                               text=True, timeout=10)
+            r = subprocess.run([_cups_tool('lpstat'), '-d'],
+                               capture_output=True, text=True, encoding='utf-8',
+                               errors='replace', timeout=15)
             for ln in (r.stdout or '').splitlines():
                 if 'default destination' in ln:
                     return ln.split(':', 1)[1].strip()
@@ -1273,7 +1429,23 @@ def default_printer():
 def printer_supports_duplex(printer):
     """查询打印机是否支持双面; 查询失败时不阻止打印(返回 True)"""
     if IS_MAC:
-        return True      # CUPS 对不支持的选项自动忽略, 不必预检
+        # CUPS: 看队列的选项表里有没有双面(sides)。查得到选项表但没有双面 = 不支持
+        try:
+            r = subprocess.run([_cups_tool('lpoptions'), '-p', printer, '-l'],
+                               capture_output=True, text=True, encoding='utf-8',
+                               errors='replace', timeout=15)
+            listed = (r.stdout or '').strip()
+            if listed:
+                for ln in listed.splitlines():
+                    key = ln.split(':', 1)[0].split('/')[0].strip()
+                    if key == 'sides':
+                        return 'two-sided' in ln
+                    if key == 'Duplex':       # 老式 PPD 驱动用的选项名
+                        return True
+                return False
+        except Exception:
+            pass
+        return True      # 查不到选项表: 不预检, 交给 CUPS 处理
     try:
         w = ctypes.WinDLL('winspool.drv')
         h = ctypes.c_void_p()
@@ -1446,38 +1618,46 @@ def _devmode_buf(printer, hprinter):
 
 def mac_print(plans, opts, printer, duplex, copies, progress=None, color='彩色'):
     """macOS 打印: 页面渲染成多页 PDF, 交给 CUPS(lp) 发送。
-    双面/黑白由 CUPS 选项控制(-o sides= / print-color-mode=)。
-    返回 (双面是否生效, 黑白/彩色是否生效) —— CUPS 接受选项即视为生效。"""
+    双面: 打印机支持才发 -o sides=two-sided-long-edge(不支持则不发, 返回 False 提示用户);
+    黑白: 软件灰度(任何打印机必然生效) + 驱动级单色选项双保险, 与 Windows 版一致。
+    打印机拒收附加选项时, 去掉选项重发一次。返回 (双面是否生效, 黑白/彩色是否生效)。"""
     pages = []
     total = len(plans)
     for k, plan in enumerate(plans):
         page = render_page(plan, opts, PRINT_DPI)
         if color == '黑白':
-            page = page.convert('L').convert('RGB')
+            page = page.convert('L').convert('RGB')     # 软件灰度
         pages.append(page)
         if progress:
             progress(k + 1, total)
     pdf = os.path.join(tempfile.gettempdir(),
                        '发票打印助手_%s.pdf' % time.strftime('%H%M%S'))
     pages[0].save(pdf, save_all=True, append_images=pages[1:],
-                  resolution=PRINT_DPI)
-    cmd = ['lp', '-d', printer, '-n', str(copies),
-           '-o', 'sides=' + ('two-sided-long-edge' if duplex
-                             else 'one-sided'),
-           '-o', 'print-color-mode=' + ('monochrome' if color == '黑白'
-                                        else 'color'),
-           pdf]
+                  resolution=float(PRINT_DPI))
+    want_duplex = bool(duplex and printer_supports_duplex(printer))
+    base = [_cups_tool('lp'), '-d', printer, '-n', str(copies)]
+    extras = ['-o', 'sides=' + ('two-sided-long-edge' if want_duplex
+                                else 'one-sided')]
+    if color == '黑白':
+        extras += ['-o', 'print-color-mode=monochrome']
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = None
+        for extra in (extras, []):
+            r = subprocess.run(base + extra + [pdf], capture_output=True,
+                               text=True, encoding='utf-8', errors='replace',
+                               timeout=180)
+            if r.returncode == 0:
+                break
     finally:
         try:
             os.remove(pdf)
         except Exception:
             pass
-    if r.returncode != 0:
+    if r is None or r.returncode != 0:
         raise RuntimeError('发送打印任务失败 [%s]\n%s'
-                           % (printer, (r.stderr or r.stdout or '').strip()))
-    return True, True
+                           % (printer, ((r.stderr or r.stdout or '').strip()
+                                        if r else '')))
+    return want_duplex, True
 
 
 def gdi_print(plans, opts, printer, duplex, copies, progress=None, color=None,
@@ -1859,6 +2039,7 @@ class App:
         self._hover_cache = {}        # id(item) -> 缩略图 PhotoImage
         self._ocr_cache = load_ocr_cache()
         self._ocr_running = False
+        self._dnd_stat = (0, 0)        # 拖放注册统计 (成功, 失败), 自检用
 
         # ---- 状态变量
         self.xlsx_path = tk.StringVar(value='(未导入)')
@@ -2428,6 +2609,7 @@ class App:
                     n_fail += 1
                     if first_err is None:
                         first_err = repr(ex)
+        self._dnd_stat = (n_ok, n_fail)
         is_admin = False
         try:
             is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -2597,8 +2779,8 @@ class App:
         """按统一模板规则后台识别购买方:
         发票粘在“发票详情”列内 -> 识别该发票图片;
         旧格式(发票混在凭证列) -> 兼容识别; 读不出则标记“开票主体读取失败”"""
-        if IS_MAC:
-            return    # mac 无 Windows OCR, 跳过购买方识别(不影响打印)
+        if not ocr_available():
+            return    # 本机没有系统 OCR: 跳过购买方识别(不影响打印, 可手动指定)
         if self._ocr_running:
             return
         runs = []
@@ -2656,7 +2838,9 @@ class App:
                         empty_streak += 1
                         if empty_streak >= 2 and not found_any:
                             disabled = True
-                            status('未启用发票识别(系统缺少中文 OCR 语言包)')
+                            status('未启用发票识别(系统缺少中文 OCR 语言包)'
+                                   if IS_WIN
+                                   else '未启用发票识别(系统 OCR 不可用)')
                             break
                     buyer = (extract_buyer_from_lines(lines)
                              or extract_buyer(' '.join(p['t'] for p in lines)))
@@ -2689,14 +2873,17 @@ class App:
             status('购买方识别完成' + tail if found_any
                    else '购买方识别完成(未在发票中找到购买方)' + tail)
 
-        def refresh():
+        def refresh(again=False):
             try:
                 self.rebuild_tree()
                 self.refresh_summary()
+                if again:
+                    # 识别进行中又导入了新图片(如 Excel 和 PDF 一起拖入): 接着识别剩下的
+                    self.start_ocr_backfill()
             except Exception:
                 pass
         try:
-            self.root.after(0, refresh)
+            self.root.after(0, lambda: refresh(not disabled))
         except Exception:
             pass
 
@@ -3146,8 +3333,83 @@ class App:
             self.root.after(0, lambda: self.print_btn.config(state='normal'))
 
 
+SELFTEST_BUYER = '橙子测试科技有限公司'      # 测试发票上的购买方(纯假数据)
+SELFTEST_BUYER_B = '清风测试服务有限公司'    # 第二个购买方, 验证按购买方隔离
+SELFTEST_SELLER = '蓝天白云数智科技发展股份有限公司'
+
+
+def make_test_invoice(buyer=SELFTEST_BUYER, seller=SELFTEST_SELLER):
+    """画一张仿数电票版式的测试发票(纯假数据, 仅用于自检/冒烟测试)。
+    版式照着真实的电子发票画 —— 购买方在左上、销售方在右上、最底下有“开票人”一行。
+    购买方识别是按“文字范围内的相对位置”找的, 版式不像就测不出真实效果"""
+    W, H = 1054, 699
+    red, ink = (156, 30, 30), (25, 25, 25)
+    img = Image.new('RGB', (W, H), 'white')
+    d = ImageDraw.Draw(img)
+
+    def text(x, y, s, px=15, anchor='la', fill=ink):
+        d.text((x, y), s, font=get_font(px), fill=fill, anchor=anchor)
+
+    def hline(y, x0=20, x1=W - 20):
+        d.line([(x0, y), (x1, y)], fill=red, width=1)
+
+    def vline(x, y0, y1):
+        d.line([(x, y0), (x, y1)], fill=red, width=1)
+
+    def vtext(x, y, s, px=12):        # 竖排的“购买方信息 / 销售方信息”
+        for i, ch in enumerate(s):
+            text(x, y + i * (px + 3), ch, px, fill=red)
+
+    # 左上角的二维码(随机小方块, 只求形似: OCR 会在这一带读到些无意义的碎片)
+    rnd = random.Random(7)
+    for gy in range(25):
+        for gx in range(25):
+            if rnd.random() < 0.45:
+                x, y = 30 + gx * 4, 28 + gy * 4
+                d.rectangle([x, y, x + 3, y + 3], fill=(20, 20, 20))
+    text(W / 2, 42, '电子发票（增值税专用发票）', 34, anchor='ma', fill=red)
+    text(W - 22, 52, '发票号码：26332000007720228741', 15, anchor='ra')
+    text(W - 22, 82, '开票日期：2026年09月07日', 15, anchor='ra')
+    hline(150)
+    hline(258)
+    hline(456)
+    hline(483)
+    hline(515)
+    hline(622)
+    vline(20, 150, 622)
+    vline(W - 20, 150, 622)
+    vline(50, 150, 258)                        # | 购买方信息 |  名称 …
+    vline(520, 150, 258)                       # 购买方 | 销售方
+    vline(548, 150, 258)
+    vline(270, 483, 515)                       # 价税合计(大写) | (小写)
+    vline(50, 515, 622)                        # | 备注 | …
+    vtext(36, 166, '购买方信息')
+    vtext(532, 166, '销售方信息')
+    text(60, 166, '名称：' + buyer, 15)
+    text(560, 166, '名称：' + seller, 15)
+    text(60, 220, '统一社会信用代码/纳税人识别号：91430100TESTPE2G', 12)
+    text(560, 220, '统一社会信用代码/纳税人识别号：91330110TESTUW2M5L', 12)
+    for x, s in ((84, '项目名称'), (215, '规格型号'), (345, '单 位'), (465, '数 量'),
+                 (594, '单 价'), (720, '金  额'), (796, '税率/征收率'), (980, '税  额')):
+        text(x, 266, s, 14, fill=red)
+    text(22, 283, '*生产生活服务*技术服务费', 14)
+    for x, s in ((724, '7482.93'), (830, '1%'), (978, '74.83')):
+        text(x, 283, s, 13)
+    text(100, 464, '合    计', 14)
+    for x, s in ((704, '¥7482.93'), (978, '¥74.83')):
+        text(x, 464, s, 13)
+    text(86, 494, '价税合计（大写）', 14)
+    text(292, 494, '⊗柒仟伍佰伍拾柒圆柒角陆分', 13)
+    text(728, 494, '（小写）¥7557.76', 13)
+    text(28, 526, '备 注', 12, fill=red)
+    text(58, 524, '销方开户银行：杭州银行股份有限公司艮山支行', 12)
+    text(422, 524, '银行账号：3301041060008419081', 12)
+    text(96, 652, '开票人：张三', 15)
+    return img
+
+
 def run_selftest():
-    """--selftest: 验证依赖与打印机(打包 exe 后快速自检用)"""
+    """--selftest: 验证依赖、字体、OCR 与打印机(打包后快速自检用)"""
     lines = ['平台: %s' % ('macOS (打印走 CUPS)' if IS_MAC else 'Windows')]
     for label, modname in (('Pillow', 'PIL'), ('openpyxl', 'openpyxl'),
                            ('pypdfium2', 'pypdfium2')):
@@ -3173,6 +3435,29 @@ def run_selftest():
         lines.append('打印管线(CUPS lp) %s' % ('OK: ' + lp if lp
                                               else '未找到 lp 命令'))
         lines.append('XLS转换组件: mac 版不支持 .xls, 请另存为 .xlsx')
+        try:   # 中文字体: 打印信息标签用
+            f = get_font(24)
+            lines.append('中文字体 %s: %s' % (
+                'OK' if _font_ok(f) else 'FAIL',
+                getattr(f, 'path', None) or 'PIL 默认字体(不含中文)'))
+        except Exception as e:
+            lines.append('中文字体 FAIL: %r' % e)
+        try:   # 购买方识别: 系统自带 OCR(离线), 实测一张自动生成的测试发票
+            if not ocr_available():
+                lines.append('OCR(Vision) FAIL: 未找到内置 OCR 工具 %s'
+                             % MAC_OCR_BIN)
+            else:
+                buf = io.BytesIO()
+                make_test_invoice().save(buf, format='PNG')
+                t0 = time.time()
+                got = ocr_extract_buyer(buf.getvalue(), '.png')
+                lines.append('OCR(Vision) %s: 测试发票识别为「%s」(期望「%s」) '
+                             '耗时 %.1f 秒' % (
+                                 'OK' if got == SELFTEST_BUYER else 'FAIL',
+                                 got or '(空)', SELFTEST_BUYER,
+                                 time.time() - t0))
+        except Exception as e:
+            lines.append('OCR(Vision) FAIL: %r' % e)
     try:   # 拖放支持: 需真正加载 tkdnd 扩展
         from tkinterdnd2 import TkinterDnD, DND_FILES
         r = TkinterDnD.Tk()
@@ -3206,9 +3491,305 @@ def run_selftest():
     return 0 if not any('FAIL' in x for x in lines) else 1
 
 
+def run_smoke():
+    """--smoke: 图形界面冒烟测试(打包后在目标系统上验证整条链路)。
+    真实启动界面, 依次走 导入 → 识别购买方 → 勾选 → 排版 → 预览/旋转 → 导出 PDF;
+    过程中的弹窗只记录不显示(没人点也不会卡住)。结果写入临时目录的
+    《发票打印助手_冒烟.txt》, 全部通过 exit 0, 否则 exit 1。
+    可选环境变量: FP_SMOKE_FIXTURES=夹具目录   FP_SMOKE_PRINTER=测试打印队列名(macOS)"""
+    out_path = os.path.join(tempfile.gettempdir(), '发票打印助手_冒烟.txt')
+    lines = ['--- 发票打印助手 界面冒烟 %s ---' % time.strftime('%Y-%m-%d %H:%M:%S'),
+             '平台: %s %s%s' % (sys.platform, APP_VERSION,
+                                ' · 打包版' if getattr(sys, 'frozen', False)
+                                else ' · 源码运行')]
+    root = None
+    dialogs = []                # 冒烟过程中出现的弹窗 (类型, 标题, 内容)
+
+    def write_out():
+        with open(out_path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+
+    def on_timeout():           # 兜底: 任何环节卡死都保证进程退出, 结果落盘
+        lines.append('FAIL: 超时 300 秒未结束')
+        write_out()
+        os._exit(3)
+
+    watchdog = threading.Timer(300, on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+
+    def finish(code):
+        watchdog.cancel()
+        try:
+            if root is not None and root.winfo_exists():
+                root.destroy()
+        except Exception:
+            pass
+        write_out()
+        print('\n'.join(lines))
+        return code
+
+    def pump(sec):
+        """泵 Tk 事件(含 after 回调)约 sec 秒"""
+        t0 = time.time()
+        while time.time() - t0 < sec:
+            root.update()
+            time.sleep(0.02)
+
+    def step(name, fn):
+        try:
+            v = fn()
+            lines.append('%s OK%s' % (name, (': ' + str(v)) if v else ''))
+            return True
+        except Exception:
+            lines.append('%s FAIL: %s' % (
+                name, traceback.format_exc().strip().splitlines()[-1]))
+            return False
+
+    def _dlg(kind):             # 弹窗一律只记录; 询问类一律回答“是”, 让流程走下去
+        def show(title='', message='', *a, **k):
+            dialogs.append((kind, title, message))
+            return kind in ('askyesno', 'askokcancel', 'askquestion',
+                            'askretrycancel')
+        return show
+    for kind in ('showinfo', 'showwarning', 'showerror', 'askyesno',
+                 'askokcancel', 'askquestion', 'askretrycancel'):
+        setattr(messagebox, kind, _dlg(kind))
+
+    S = {}
+
+    def start_app():
+        S['app'] = App(root)
+        pump(0.5)
+        return '%s, 窗口 %sx%s, 拖放已注册到 %d 个控件%s' % (
+            '拖放组件已加载' if HAS_DND else '无拖放组件',
+            root.winfo_width(), root.winfo_height(), S['app']._dnd_stat[0],
+            '' if not S['app']._dnd_stat[1]
+            else '(%d 个失败)' % S['app']._dnd_stat[1])
+
+    def do_import():
+        app = S['app']
+        fx = os.environ.get('FP_SMOKE_FIXTURES', '')
+        paths = [os.path.join(fx, n) for n in ('sample_wps_dispimg.xlsx',
+                                               'invoice_clean.png',
+                                               'invoice_clean.pdf')]
+        paths = [p for p in paths if os.path.isfile(p)]
+        S['expect'] = (sorted([SELFTEST_BUYER, SELFTEST_BUYER_B])
+                       if paths else [SELFTEST_BUYER])
+        if paths:
+            app._route_import(paths)    # 与拖入窗口 / 粘贴导入走同一条路
+        else:                           # 没有夹具: 现场生成一张发票直接载入
+            p = os.path.join(tempfile.gettempdir(), '发票打印助手_测试发票.png')
+            make_test_invoice().save(p)
+            with open(p, 'rb') as f:
+                blob = f.read()
+            app.load_items([ImageItem(
+                sheet='冒烟测试', row=2, col=7, filename=p, data=blob,
+                label='冒烟测试订单', is_invoice=True)], '冒烟测试发票.png')
+        t0 = time.time()
+        idle = None
+        while time.time() - t0 < 240:
+            pump(0.05)
+            if app._ocr_running:        # 两轮识别之间有个空档, 要等它稳定停下
+                idle = None
+            elif idle is None:
+                idle = time.time()
+            elif time.time() - idle >= 1.0:
+                break
+        pump(0.5)                       # 让识别线程排队的刷新回调跑完
+        if app._ocr_running:
+            raise AssertionError('购买方识别 240 秒未结束')
+        if not app.items:
+            raise AssertionError('没有导入任何图片')
+        return '%s → %d 张图片' % (
+            ('%d 个夹具文件' % len(paths)) if paths else '现场生成的测试发票',
+            len(app.items))
+
+    def check_ocr():
+        app = S['app']
+        inv = [it for it in app.items if it.is_invoice]
+        if not inv:
+            raise AssertionError('没有识别出“发票详情”里的发票图片')
+        got = sorted(set(it.buyer for it in inv))
+        if got != S['expect']:
+            raise AssertionError('购买方识别为 %s, 期望 %s' % (got, S['expect']))
+        return '发票 %d 张, 购买方: %s' % (len(inv), '、'.join(got))
+
+    def do_layout():
+        app = S['app']
+        app.select_all(True)
+        app.refresh_summary()
+        sel = app.selected_items()
+        opts = app.current_opts()
+        plans = plan_pages(sel, opts)
+        placed = [it for p in plans for it in p[2]]
+        if len(placed) != len(sel) or set(map(id, placed)) != set(map(id, sel)):
+            raise AssertionError('排版漏图/重复: 选中 %d 张, 排进 %d 个位置'
+                                 % (len(sel), len(placed)))
+        iso = False
+        if len({it.buyer for it in sel if it.buyer}) >= 2:
+            iso = True                   # 多个购买方: 任何一页都不能混入不同购买方
+            for k, p in enumerate(plans):
+                pb = {it.buyer for it in p[2] if it.buyer}
+                if len(pb) > 1:
+                    raise AssertionError('第 %d 页混排了不同购买方' % (k + 1))
+        S['plans'], S['opts'] = plans, opts
+        return '%s, 共 %d 页%s' % (app.summary_var.get(), len(plans),
+                                   ', 已按购买方隔离' if iso else '')
+
+    def do_render():
+        page = render_page(S['plans'][0], S['opts'], 60)
+        if page.convert('L').getextrema()[0] > 200:
+            raise AssertionError('渲染出来的页面是空白的')
+        return '首页 %dx%d 像素, 已排入 %d 张图' % (
+            page.width, page.height, len(S['plans'][0][2]))
+
+    def do_lightbox():
+        app = S['app']
+        it = app.items[0]
+        app.show_item_preview(it)
+        app._render_preview()
+        if getattr(app, '_preview_img', None) is None:
+            raise AssertionError('预览图没有生成')
+        app._open_lightbox(it)
+        pump(0.3)
+        if getattr(app, '_lightbox', None) is None:
+            raise AssertionError('大图窗口没有创建')
+        app._lightbox.destroy()
+        app._lightbox = None
+        return '图片预览与大图窗口正常'
+
+    def do_pagepreview():
+        app = S['app']
+        win = PagePreviewWindow(root, app.selected_items(),
+                                app.current_opts(), '单面')
+        pump(0.5)
+        win._display_pages()
+        if len(win._pages) != len(S['plans']):
+            raise AssertionError('预览 %d 页, 排版 %d 页' % (len(win._pages),
+                                                          len(S['plans'])))
+        first = win._plans[0][2][0] if win._plans[0][2] else None
+        note = ''
+        if first is not None:            # 手动旋转: 点一次顺时针 90°
+            r0 = int(first.user_rot or 0)
+            win._rotate_item(first, 0)
+            pump(0.2)
+            if int(first.user_rot) != (r0 + 90) % 360:
+                raise AssertionError('手动旋转未生效')
+            first.user_rot = r0
+            note = ', 手动旋转生效'
+        win.destroy()
+        return '%d 页预览正常%s' % (len(win._pages), note)
+
+    def do_pdf():
+        app = S['app']
+        path = os.path.join(tempfile.gettempdir(), '发票打印助手_冒烟导出.pdf')
+        pages = list(iter_pages(app.selected_items(), app.current_opts(), 60))
+        pages[0].save(path, save_all=True, append_images=pages[1:],
+                      resolution=60.0)
+        size = os.path.getsize(path)
+        if size < 1000:
+            raise AssertionError('导出的 PDF 是空的')
+        return '%d 页, %d 字节' % (len(pages), size)
+
+    def do_printers():
+        ps = list_printers()
+        dp = default_printer()
+        return '%d 台%s' % (len(ps), ('; 默认: ' + dp) if dp else '')
+
+    def do_print():
+        pr = os.environ.get('FP_SMOKE_PRINTER')
+        if not IS_MAC or not pr:
+            return '跳过(仅 macOS, 且需指定测试打印队列)'
+        out = []
+        for duplex, color in ((False, '彩色'), (True, '黑白')):
+            dup, _col = mac_print(S['plans'], S['opts'], pr, duplex, 1, None,
+                                  color)
+            out.append('%s%s' % (color, '双面' if dup else '单面'))
+        return '已提交到测试队列 %s: %s' % (pr, ' + '.join(out))
+
+    def run_all():
+        try:
+            if not step('界面初始化', start_app):
+                S['code'] = 1
+                return
+            ok = True
+            for name, fn in (('导入(Excel/图片/PDF)', do_import),
+                             ('识别购买方', check_ocr),
+                             ('勾选与排版', do_layout),
+                             ('渲染页面', do_render),
+                             ('图片预览/大图', do_lightbox),
+                             ('排版预览/手动旋转', do_pagepreview),
+                             ('导出 PDF', do_pdf),
+                             ('打印机列表', do_printers),
+                             ('打印(测试队列)', do_print)):
+                ok = step(name, fn) and ok
+            errs = [d for d in dialogs if d[0] == 'showerror']
+            lines.append('弹窗记录: %s' % ('; '.join(
+                '%s: %s' % (d[0], (d[2] or d[1] or '').splitlines()[0][:80])
+                for d in dialogs) or '无'))
+            if errs:
+                lines.append('弹窗报错 FAIL: %s' % errs[0][2])
+                ok = False
+            lines.append('结果: %s' % ('全部通过' if ok else '存在失败项'))
+            S['code'] = 0 if ok else 1
+        finally:
+            root.quit()                 # 结束 mainloop, 把控制权交回 run_smoke
+
+    try:
+        root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
+        root.update()
+    except Exception:
+        lines.append('界面初始化 FAIL: 无法创建窗口: %s'
+                     % traceback.format_exc().strip().splitlines()[-1])
+        return finish(1)
+    # Tk 回调里的异常默认只打到 stderr, 这里改成记进报告
+    root.report_callback_exception = lambda *a: lines.append(
+        'FAIL: 界面回调异常: %r' % (a[1],))
+    # 整个流程跑在 mainloop 里面, 和真实运行一致: 识别线程是靠 root.after 回到
+    # 主线程刷新界面并接着识别下一批的, 主线程不在 mainloop 里时 Tkinter 会拒绝
+    # 这种跨线程调用(被静默吞掉), 测出来的就不是真实行为
+    root.after(60, run_all)
+    root.mainloop()
+    return finish(S.get('code', 1))
+
+
+def run_ocr_debug(paths):
+    """--ocr-debug <图片...>: 把系统 OCR 对每张图的逐行识别结果(文字+坐标)写成文本,
+    存到图片旁边的《图片名.ocr.txt》。购买方识别不准时, 让同事运行这个命令、把结果
+    发回来, 就能远程分清是 OCR 没读对, 还是提取规则没覆盖到"""
+    if not paths:
+        print('用法: 发票打印助手 --ocr-debug <图片路径> [更多图片...]')
+        return 2
+    for p in paths:
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+            lines = ocr_image_lines(data, os.path.splitext(p)[1] or '.png',
+                                    timeout=60)
+            buyer = (extract_buyer_from_lines(lines)
+                     or extract_buyer(' '.join(x['t'] for x in lines)))
+            out = p + '.ocr.txt'
+            with open(out, 'w', encoding='utf-8') as f:
+                f.write('图片: %s\nOCR 可用: %s\n识别行数: %d\n提取到的购买方: %s\n\n'
+                        % (p, ocr_available(), len(lines), buyer or '(空)'))
+                for x in lines:
+                    f.write(json.dumps(x, ensure_ascii=False) + '\n')
+            print('已写出: %s (共 %d 行, 购买方=%s)'
+                  % (out, len(lines), buyer or '(空)'))
+        except Exception:
+            print(traceback.format_exc())
+            return 1
+    return 0
+
+
 def main():
     if '--selftest' in sys.argv:
         sys.exit(run_selftest())
+    if '--smoke' in sys.argv:
+        sys.exit(run_smoke())
+    if '--ocr-debug' in sys.argv:
+        sys.exit(run_ocr_debug(sys.argv[sys.argv.index('--ocr-debug') + 1:]))
     # 高分屏适配: 声明 DPI 感知(必须在创建任何窗口之前)
     try:
         import ctypes
