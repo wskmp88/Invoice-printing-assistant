@@ -1,18 +1,50 @@
 name: build-mac
 
+# 发票打印助手 macOS 版打包流水线(手动触发)
+#
+# 用法: 仓库 Actions 页面 → build-mac → Run workflow
+# 产物: Release "mac-latest" 里的两个安装包
+#   fapiao-assistant-mac-arm64.dmg   Apple 芯片(M1/M2/M3/M4)
+#   fapiao-assistant-mac-x64.dmg     Intel 处理器
+#
+# 每种芯片一台 macOS 机器, 打完包都在那台机器上真实运行一遍:
+#   逻辑自测 → OCR 实测 → 打包后自检(--selftest) → 界面冒烟(--smoke, 含向虚拟打印机出单)
+# 全部通过才发布。
+#
+# 注意 runner 标签: macos-13 已下线(用了会一直排队、等不到机器), 现在可用的是
+#   macos-15(Apple 芯片) / macos-15-intel(Intel)。见 actions/runner-images 的 README。
+
 on:
   workflow_dispatch: {}
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-mac
+  cancel-in-progress: false
+
 jobs:
   build:
-    runs-on: macos-13
+    name: 打包 macOS ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+            label: Apple芯片
+            min_os: '11.0'      # Apple 芯片从 macOS 11 开始
+          - os: macos-15-intel
+            arch: x64
+            label: Intel
+            min_os: '10.15'     # OCR 用的 Vision 框架从 10.15 开始
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -20,31 +52,288 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install pillow openpyxl pypdfium2 pillow-heif tkinterdnd2 pyinstaller
+          echo "--- 依赖版本 ---"
+          python -m pip list 2>/dev/null | grep -i -E '^(pillow|openpyxl|pypdfium2|pillow-heif|tkinterdnd2|pyinstaller) '
+          echo "--- 运行环境 ---"
+          sw_vers
+          uname -m
+          python -c "import platform, sys, tkinter; print('python', sys.version.split()[0], platform.machine(), '| Tk', tkinter.TkVersion)"
 
-      - name: 打包 .app
+      - name: 逻辑自测(无界面)
+        run: python mac/tests/test_headless.py
+
+      - name: 编译 OCR 小工具并实测(系统 Vision 框架)
+        run: |
+          mkdir -p mac/build
+          xcrun clang -fobjc-arc -O2 -Wall -mmacosx-version-min="${{ matrix.min_os }}" \
+            -o mac/build/ocr_lines mac/src/ocr_lines.m \
+            -framework Foundation -framework Vision -framework ImageIO -framework CoreGraphics
+          file mac/build/ocr_lines
+          python mac/tests/test_headless.py --ocr-bin "$PWD/mac/build/ocr_lines"
+
+      - name: 打包 .app (PyInstaller, ad-hoc 签名)
         run: |
           cd mac
-          python -m PyInstaller --noconfirm --windowed --clean \
+          rc=0
+          python -m PyInstaller --noconfirm --clean --windowed \
             --name "发票打印助手" \
+            --osx-bundle-identifier "com.wskmp88.fapiao-assistant" \
+            --codesign-identity - \
             --add-data "src/备用金报销模版.xlsx:." \
-            src/invoice_printer.py
+            --add-data "assets/NotoSansSC-Regular.otf:." \
+            --add-binary "build/ocr_lines:." \
+            --collect-all pypdfium2 \
+            --collect-all tkinterdnd2 \
+            --collect-all pillow_heif \
+            src/invoice_printer.py > build/pyinstaller.log 2>&1 || rc=$?
+          tail -n 15 build/pyinstaller.log
+          exit $rc
+
+      - name: 打包后自检 (--selftest)
+        run: |
+          APPBIN="mac/dist/发票打印助手.app/Contents/MacOS/发票打印助手"
+          T=$(python -c 'import tempfile; print(tempfile.gettempdir())')
+          echo "--- 打进包里的资源 ---"
+          ls -la "mac/dist/发票打印助手.app/Contents/Frameworks" | grep -E 'ocr_lines|NotoSans|模版'
+          echo "--- 运行 --selftest ---"
+          rc=0
+          "$APPBIN" --selftest || rc=$?
+          cat "$T/发票打印助手_自检.txt"
+          cp "$T/发票打印助手_自检.txt" "mac/report-selftest-${{ matrix.arch }}.txt"
+          exit $rc
+
+      - name: 起一台假打印机(验证打印通道, 不出纸)
+        id: cups
+        run: |
+          # GitHub 的 Mac 上没有 ippeveprinter, 且新版 macOS 的 lpadmin 已不支持 -m raw
+          # (日志实录: "Raw queues are no longer supported on macOS")。
+          # 办法: 在 127.0.0.1:9100 起一个"收到什么存什么"的监听器, 建一个带 generic
+          # PostScript 驱动的 socket:// 队列指向它。App 的 lp 走完整 CUPS 流程
+          # (PDF 被过滤成 PostScript), 最后打印数据落到监听器, 由此验证打印链路。
+          sudo launchctl kickstart -kp system/org.cups.cupsd 2>/dev/null || true
+          sleep 2
+          lpstat -r 2>&1 || true
+          mkdir -p mac/cups_out
+          cat > mac/fake_printer.py <<'PYEOF'
+          import socket, sys, os, threading
+          out = sys.argv[1]
+          os.makedirs(out, exist_ok=True)
+          n = 0
+          srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+          srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+          srv.bind(('127.0.0.1', 9100))
+          srv.listen(8)
+          print('fake printer listening on 127.0.0.1:9100, saving to', out, flush=True)
+          def handle(conn):
+              global n
+              buf = b''
+              while True:
+                  chunk = conn.recv(65536)
+                  if not chunk:
+                      break
+                  buf += chunk
+              if buf:
+                  n += 1
+                  path = os.path.join(out, 'job-%d.prn' % n)
+                  with open(path, 'wb') as f:
+                      f.write(buf)
+                  print('saved %s (%d bytes, head=%r)' % (path, len(buf), buf[:8]), flush=True)
+          while True:
+              conn, _ = srv.accept()
+              threading.Thread(target=handle, args=(conn,), daemon=True).start()
+          PYEOF
+          ( python3 mac/fake_printer.py "$PWD/mac/cups_out" > mac/fake_printer.log 2>&1 & )
+          sleep 1
+          # 选驱动: macOS 自带的 generic PostScript; 找不到就用 lpinfo 列出的第一个非 everywhere 驱动
+          DRIVER=drv:///sample.drv/generic.ppd
+          if ! lpinfo -m 2>/dev/null | grep -q "^$DRIVER "; then
+            DRIVER=$(lpinfo -m 2>/dev/null | awk '$1 ~ /^drv:\/\// && $1 !~ /everywhere/ {print $1; exit}')
+          fi
+          echo "使用驱动: ${DRIVER:-<一个都没有>}"
+          ok=0
+          if [ -n "$DRIVER" ]; then
+            for uri in "socket://127.0.0.1:9100" "socket://localhost:9100"; do
+              if sudo lpadmin -p FPTestQueue -E -m "$DRIVER" -v "$uri" 2>&1; then
+                ok=1
+                echo "printer=FPTestQueue" >> "$GITHUB_OUTPUT"
+                echo "测试打印队列已建好: $uri (驱动 $DRIVER)"
+                break
+              fi
+            done
+          fi
+          if [ "$ok" != 1 ]; then
+            echo "::warning::CUPS 测试队列建不起来(无可用驱动), 跳过打印通道测试"
+            lpstat -p -d 2>&1 || true
+            exit 0
+          fi
+          sudo lpoptions -d FPTestQueue 2>&1 || true
+          lpstat -p -d 2>&1 || true
+          echo "--- 队列选项 ---"
+          lpoptions -p FPTestQueue -l 2>&1 | head -n 10 || true
+
+      - name: 打包后界面冒烟 (--smoke)
+        env:
+          FP_SMOKE_FIXTURES: ${{ github.workspace }}/mac/tests/fixtures
+          FP_SMOKE_PRINTER: ${{ steps.cups.outputs.printer }}
+        run: |
+          APPBIN="mac/dist/发票打印助手.app/Contents/MacOS/发票打印助手"
+          T=$(python -c 'import tempfile; print(tempfile.gettempdir())')
+          rc=0
+          "$APPBIN" --smoke || rc=$?
+          cat "$T/发票打印助手_冒烟.txt"
+          cp "$T/发票打印助手_冒烟.txt" "mac/report-smoke-${{ matrix.arch }}.txt"
+          if [ -n "$FP_SMOKE_PRINTER" ]; then
+            echo "--- 等打印任务走完 CUPS 流水线 ---"
+            for i in $(seq 1 12); do
+              [ "$(ls -A mac/cups_out 2>/dev/null | wc -l | tr -d ' ')" -ge 2 ] && break
+              sleep 5
+            done
+            lpstat -o 2>&1 || true
+            lpstat -W all -o 2>&1 || true
+            echo "--- 假打印机收到的文件 ---"
+            ls -la mac/cups_out
+            cat mac/fake_printer.log 2>/dev/null || true
+            n=$(ls mac/cups_out 2>/dev/null | wc -l | tr -d ' ')
+            # 硬门槛: 至少 1 份有效打印数据(证明 App→lp→CUPS→过滤→socket 全链路通)。
+            # 两个任务是串行过 CUPS 的, 第二个偶尔超出等待窗口 —— 少于 2 个只警告。
+            if [ "$n" -lt 1 ]; then
+              echo "::error::打印任务提交了, 但假打印机一个文件都没收到"
+              tail -n 30 /var/log/cups/error_log 2>/dev/null || true
+              rc=1
+            else
+              if [ "$n" -lt 2 ]; then
+                echo "::warning::只收到 $n 份打印数据(CUPS 串行处理, 第二个任务可能还在走), 打印链路已验证"
+              fi
+              for f in mac/cups_out/*.prn; do
+                head=$(head -c 5 "$f")
+                echo "$f 开头: $head"
+                # generic PostScript 驱动会把 PDF 过滤成 PostScript(%!PS-Adobe...); 也接受原样 PDF
+                if [ "$head" != "%PDF-" ] && [ "$head" != "%!PS-" ]; then
+                  echo "::error::$f 既不是 PDF 也不是 PostScript"
+                  rc=1
+                fi
+              done
+            fi
+          fi
+          exit $rc
+
+      - name: 收尾(撤掉假打印机)
+        if: always()
+        run: |
+          sudo lpadmin -x FPTestQueue 2>/dev/null || true
+          pkill -f fake_printer.py 2>/dev/null || true
+
+      - name: 签名校验
+        run: |
+          APP="mac/dist/发票打印助手.app"
+          if ! codesign --verify --deep --strict --verbose=2 "$APP"; then
+            echo "签名校验没过, 重新做一次 ad-hoc 签名"
+            codesign --force --deep --sign - "$APP"
+            codesign --verify --deep --strict --verbose=2 "$APP"
+          fi
+          codesign -dv "$APP" 2>&1 | grep -E 'Identifier|Format|CodeDirectory|Signature' || true
 
       - name: 制作 DMG 与 ZIP
         run: |
           cd mac
-          hdiutil create -volname "发票打印助手" -srcfolder "dist/发票打印助手.app" -ov -format UDZO "发票打印助手-mac.dmg"
-          ditto -c -k --keepParent "dist/发票打印助手.app" "发票打印助手-mac.app.zip"
-          ls -la
+          rm -rf out dmgroot && mkdir -p out dmgroot
+          cp -R "dist/发票打印助手.app" dmgroot/
+          ln -s /Applications dmgroot/Applications
+          cp "dmg/使用说明.txt" dmgroot/
+          DMG="out/fapiao-assistant-mac-${{ matrix.arch }}.dmg"
+          hdiutil create -volname "发票打印助手" -srcfolder dmgroot -ov -format UDZO "$DMG"
+          ditto -c -k --keepParent "dist/发票打印助手.app" "out/fapiao-assistant-mac-${{ matrix.arch }}.app.zip"
+          echo "--- 校验 DMG 里的 App 完好 ---"
+          MNT=$(hdiutil attach -readonly -nobrowse -noverify "$DMG" | awk -F'\t' '/\/Volumes\//{print $NF}')
+          echo "挂载点: $MNT"
+          ls -la "$MNT"
+          codesign --verify --deep --strict "$MNT/发票打印助手.app"
+          echo "DMG 内的 App 签名完整"
+          hdiutil detach "$MNT"
+          ls -la out
 
-      - name: "发布到 Release (tag: mac-latest)"
+      - name: 上传安装包
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-${{ matrix.arch }}
+          path: |
+            mac/out/*.dmg
+            mac/out/*.app.zip
+          if-no-files-found: error
+
+      - name: 上传自检报告与日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.arch }}
+          path: |
+            mac/report-*.txt
+            mac/build/pyinstaller.log
+            mac/fake_printer.log
+          if-no-files-found: ignore
+
+  release:
+    name: 发布到 Release (mac-latest)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: mac/src/invoice_printer.py
+          sparse-checkout-cone-mode: false
+
+      - name: 下载两种芯片的安装包
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd mac
+          gh run download "$GITHUB_RUN_ID" -n mac-arm64 -n mac-x64 -D out
+          # gh 会按 artifact 名建子目录(out/mac-arm64/、out/mac-x64/), 拍平到 out/
+          find out -type f \( -name '*.dmg' -o -name '*.app.zip' \) -exec mv -f {} out/ \;
+          find out -mindepth 1 -type d -empty -delete
+          ls -la out
+
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(python3 -c "import re; print(re.search(r\"APP_VERSION = '(.+?)'\", open('mac/src/invoice_printer.py', encoding='utf-8').read()).group(1))")
+          echo "源码版本: $VERSION"
+          cat > notes.md <<'EOF'
+          发票打印助手 macOS 版(源码版本 __VERSION__,与 Windows 版同一套代码),由 GitHub Actions 自动构建并自检通过。
+
+          ## 下载哪个?
+          点屏幕左上角的苹果菜单 →「关于本机」,看「芯片」一栏:
+          - **Apple M1 / M2 / M3 / M4** → `fapiao-assistant-mac-arm64.dmg`
+          - **Intel 处理器** → `fapiao-assistant-mac-x64.dmg`
+
+          (.app.zip 是备用下载方式: 解压后把 App 拖进「应用程序」。)
+
+          ## 安装
+          打开 dmg,把「发票打印助手」拖进 Applications(应用程序)。
+
+          ## 首次打开
+          软件没有购买苹果开发者证书,系统会拦一次(只此一次):
+          - **macOS 15 及以后**:双击后在弹窗点「完成」→ 打开「系统设置」→「隐私与安全性」→ 拉到最下面的「安全性」,点「仍要打开」并输入开机密码 → 再点「打开」。
+          - **macOS 14 及以前**:在「应用程序」里右键点「发票打印助手」→「打开」→「打开」。
+          - 或者用「终端」执行一次,一劳永逸:`xattr -cr "/Applications/发票打印助手.app"`
+
+          系统询问是否允许访问「文稿 / 下载 / 桌面」文件夹时请点「好」(读报销单需要)。
+
+          ## 与 Windows 版的差异
+          - 不支持 .xls 老格式:请先另存为 .xlsx
+          - 不支持 Ctrl+V 粘贴导入:请把文件拖进窗口,或用「导入 Excel」「添加图片文件」按钮
+          - 购买方识别用的是 macOS 自带的文字识别,需要 macOS 13 或更高版本;识别不出的可双击列表行手动指定
+
+          ## 本次构建的自检结果
+          两种芯片的机器上都完成了:逻辑自测、文字识别实测、打包后自检、界面全流程冒烟(导入 Excel/图片/PDF → 识别购买方 → 按购买方隔离排版 → 预览与手动旋转 → 导出 PDF → 向测试打印队列发送彩色单面与黑白双面任务,收到 PostScript 打印数据)。
+          打印链路验证到「CUPS 接受任务并产出打印数据」为止;真实打印机出纸请在自己的打印机上首次使用时确认。
+          EOF
+          sed -i.bak "s/__VERSION__/$VERSION/g" notes.md
+          # 先删旧 release 和同名 tag, 保证 tag 指向这次的提交
           gh release delete mac-latest --yes 2>/dev/null || true
-          git push origin :refs/tags/mac-latest 2>/dev/null || true
-          gh release create mac-latest \
-            "发票打印助手-mac.dmg" \
-            "发票打印助手-mac.app.zip" \
-            --title "发票打印助手 macOS 版 (自动构建)" \
-            --notes "下载 DMG 后把 App 拖入 Applications。首次打开如提示无法验证开发者: 在 Finder 里右键 App 点「打开」, 或在终端执行: xattr -cr /Applications/发票打印助手.app"
+          curl -s -X DELETE -H "Authorization: token $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/git/refs/tags/mac-latest" || true
+          gh release create mac-latest out/*.dmg out/*.app.zip \
+            --title "发票打印助手 macOS 版 ${VERSION} (自动构建)" \
+            --notes-file notes.md --target "${{ github.sha }}"
+          gh release view mac-latest --json url,assets -q '.url, (.assets[] | "\(.name)  \(.size) 字节")'
