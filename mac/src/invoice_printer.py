@@ -3994,17 +3994,29 @@ def run_smoke():
         return '%d 页, %d 字节' % (len(pages), size)
 
     def do_geometry():
-        """记住的窗口位置和大小要能恢复(v4.3 就有的行为, v4.4 改窗口落位时不能丢)"""
+        """记住的窗口位置和大小要能恢复(v4.3 就有的行为, v4.4 改窗口落位时不能丢)。
+        判定办法: 先直接把窗口摆到目标几何, 记下系统实际给成的样子作对照(窗口超出屏幕时
+        系统会自己夹小、挪位置, 各平台不同——Apple 芯片的打包机屏幕很窄, 1360x800 的默认
+        窗口都会被夹成 1004x633), 再看程序按「记住的几何」落位是否得到同样的结果"""
         app = S['app']
-        app._saved_geometry = '1200x700+40+60'
+        orig = root.winfo_geometry()
+        want = '800x500+40+60'
+        root.geometry(want)
+        pump(0.3)
+        ref = root.winfo_geometry()            # 对照组
+        root.geometry(orig)
+        pump(0.3)
+        app._saved_geometry = want
         app._place_window()
         pump(0.3)
         got = root.winfo_geometry()
-        assert got == '1200x700+40+60', '期望恢复成 1200x700+40+60, 实际 %s' % got
-        app._saved_geometry = None              # 没有记录: 回默认落位
-        app._place_window()
+        assert ref != orig, '对照几何与原窗口一样(%s), 这项检查分不出结果' % orig
+        assert got == ref, '按记住的几何落位得到 %s, 直接摆同一几何是 %s' % (got, ref)
+        root.geometry(orig)                    # 还原, 后面的步骤在正常窗口里跑
         pump(0.3)
-        return '恢复为 %s; 没有记录时 %s' % (got, root.winfo_geometry())
+        back = root.winfo_geometry()
+        assert back == orig, '期望还原成 %s, 实际 %s' % (orig, back)
+        return '记住 %s -> 落位为 %s; 还原后 %s' % (want, got, back)
 
     def do_printers():
         ps = list_printers()
