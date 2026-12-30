@@ -8,7 +8,8 @@ name: build-mac
 #   fapiao-assistant-mac-x64.dmg     Intel 处理器
 #
 # 每种芯片一台 macOS 机器, 打完包都在那台机器上真实运行一遍:
-#   逻辑自测 → OCR 实测 → 打包后自检(--selftest) → 界面冒烟(--smoke, 含向虚拟打印机出单)
+#   逻辑自测 → OCR 实测 → 打包后自检(--selftest) → 中文环境下的打印机列表 →
+#   界面冒烟(--smoke, 含向虚拟打印机出单)
 # 全部通过才发布。
 #
 # 注意 runner 标签: macos-13 已下线(用了会一直排队、等不到机器), 现在可用的是
@@ -60,7 +61,10 @@ jobs:
           python -c "import platform, sys, tkinter; print('python', sys.version.split()[0], platform.machine(), '| Tk', tkinter.TkVersion)"
 
       - name: 逻辑自测(无界面)
-        run: python mac/tests/test_headless.py
+        run: |
+          python mac/tests/test_headless.py
+          # 打印机枚举: CUPS 的输出跟着系统语言变, 这里把各种输出模拟出来测
+          python mac/tests/test_mac_printers.py
 
       - name: 编译 OCR 小工具并实测(系统 Vision 框架)
         run: |
@@ -171,6 +175,72 @@ jobs:
           echo "--- 队列选项 ---"
           lpoptions -p FPTestQueue -l 2>&1 | head -n 10 || true
 
+      - name: 中文环境下列打印机(复现旧版「找不到打印机」, 验证已修)
+        env:
+          FP_SMOKE_PRINTER: ${{ steps.cups.outputs.printer }}
+        run: |
+          # 背景: macOS 的 CUPS 工具按系统语言输出提示文字。中文系统下 lpstat -p 每行是
+          # 「打印机 XXX 目前空闲。…」, v4.3 及以前只认 "printer " 开头的英文行 -> 一台都列不出。
+          # GitHub 的 Mac 是英文系统; CUPS 在环境里同时有 SOFTWARE 和 LANG 时才采用 LANG,
+          # 照此把 CUPS 切到中文来复现。
+          Q="$FP_SMOKE_PRINTER"
+          ZH="SOFTWARE=1 LANG=zh_CN.UTF-8"
+          echo "--- 打包机默认(英文)环境: lpstat -p -d ---"
+          lpstat -p -d 2>&1 || true
+          echo "--- 中文环境: lpstat -p -d ---"
+          ( env $ZH lpstat -p -d 2>&1 || true ) | tee "mac/report-lpstat-zh-${{ matrix.arch }}.txt"
+          echo "--- 中文环境: lpstat -e (只出队列名, 不随语言变) ---"
+          ( env $ZH lpstat -e 2>&1 || true ) | head -n 5
+          if [ -z "$Q" ]; then
+            echo "::warning::没有测试队列, 只看上面的输出"
+            exit 0
+          fi
+          echo "--- 新版源码: 旧解析复现 / 正常调用 / 假装强制英文不生效(只能靠 lpstat -e) ---"
+          FP_SMOKE_PRINTER="$Q" python3 - <<'PYEOF'
+          import os
+          import subprocess
+          import sys
+
+          sys.path.insert(0, 'mac/src')
+          import invoice_printer as ip
+
+          q = os.environ['FP_SMOKE_PRINTER']
+          zh = dict(os.environ, SOFTWARE='1', LANG='zh_CN.UTF-8')
+          raw = subprocess.run(['/usr/bin/lpstat', '-p'], capture_output=True,
+                               text=True, env=zh).stdout
+          print('中文环境下 lpstat -p 第一行:', (raw.splitlines() or ['(空)'])[0])
+          print('中文输出生效:', '是' if '打印机' in raw else '否(这台机器没带中文语言包)')
+          old = sum(1 for ln in raw.splitlines() if ln.startswith('printer '))
+          print('v4.3 的旧解析在这份输出下认出 %d 台 (中文输出生效时应为 0, '
+                '也就是同事遇到的「找不到打印机」)' % old)
+
+          got = ip.list_printers()
+          print('正常调用 ->', got, '| 默认打印机:', repr(ip.default_printer()))
+          assert q in got, '正常调用没列出测试队列 %s' % q
+
+          ip._cups_env = lambda: zh          # 让 CUPS 子进程照旧输出中文
+          got2 = ip.list_printers()
+          print('只靠 lpstat -e ->', got2)
+          assert q in got2, '强制英文不生效时没列出测试队列 %s' % q
+          print('新版源码两种情况都列出了测试队列')
+          PYEOF
+          echo "--- 打包后的 App(带着中文环境变量)再自检一次 ---"
+          APPBIN="mac/dist/发票打印助手.app/Contents/MacOS/发票打印助手"
+          T=$(python -c 'import tempfile; print(tempfile.gettempdir())')
+          rc=0
+          env $ZH "$APPBIN" --selftest > "mac/selftest-zh-${{ matrix.arch }}.log" 2>&1 || rc=$?
+          cat "$T/发票打印助手_自检.txt" || true
+          if [ "$rc" != 0 ]; then
+            echo "::error::中文环境下自检返回 $rc"
+            tail -n 20 "mac/selftest-zh-${{ matrix.arch }}.log"
+            exit 1
+          fi
+          if ! grep -q "^打印机 1 台: $Q\$" "$T/发票打印助手_自检.txt"; then
+            echo "::error::打包后的 App 在中文环境下没有列出测试队列 $Q"
+            exit 1
+          fi
+          echo "打包后的 App 在中文环境下也列出了测试队列"
+
       - name: 打包后界面冒烟 (--smoke)
         env:
           FP_SMOKE_FIXTURES: ${{ github.workspace }}/mac/tests/fixtures
@@ -268,6 +338,7 @@ jobs:
           name: logs-${{ matrix.arch }}
           path: |
             mac/report-*.txt
+            mac/selftest-zh-*.log
             mac/build/pyinstaller.log
             mac/fake_printer.log
           if-no-files-found: ignore
@@ -326,7 +397,11 @@ jobs:
 
           ## 本次构建的自检结果
           两种芯片的机器上都完成了:逻辑自测、文字识别实测、打包后自检、界面全流程冒烟(导入 Excel/图片/PDF → 识别购买方 → 按购买方隔离排版 → 预览与手动旋转 → 导出 PDF → 向测试打印队列发送彩色单面与黑白双面任务,收到 PostScript 打印数据)。
+          另外在中文环境下验证了打印机列表(旧版在中文系统的 Mac 上会一台都列不出来)。
           打印链路验证到「CUPS 接受任务并产出打印数据」为止;真实打印机出纸请在自己的打印机上首次使用时确认。
+
+          ## 打开后打印机列表是空的?
+          程序只能看到系统里已经添加的打印机。请先打开「系统设置」→「打印机与扫描仪」添加打印机,再回到程序点「刷新」。
           EOF
           sed -i.bak "s/__VERSION__/$VERSION/g" notes.md
           # 先删旧 release 和同名 tag, 保证 tag 指向这次的提交

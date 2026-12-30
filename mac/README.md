@@ -43,14 +43,29 @@ Noto Sans SC（SIL OFL 授权，见同目录 `LICENSE-NotoSansSC.txt`），并�
 可能不含 `/usr/bin`）、打印机名带空格也能解析、发任务前先查打印机是否支持双面
 （不支持就不发 `sides` 选项并提示用户）、打印机拒收附加选项时去掉选项重发一次。
 
+**CUPS 的输出会跟着系统语言变，不能按英文提示文字去解析。** `lpstat -p` 每行是
+`printer XXX is idle. …`，而中文系统的 Mac 上是「打印机 XXX 目前空闲。…」。v4.3 及以前
+只认英文行首，中文用户的打印机列表永远是空的（2026-12-30 在同事的 Intel Mac 上暴露；
+打包机是英文系统，所以流水线一直是绿的）。现在的做法：
+
+- 首选 `lpstat -e`：只输出队列名，没有提示文字，不受语言影响；
+- 兜底 `lpstat -p`，并把子进程环境设成 `SOFTWARE=… LANG=C` 强制英文
+  （CUPS 要**同时**看到 `SOFTWARE` 和 `LANG` 才采用 `LANG`，否则取用户的系统语言）；
+- 一台都没找到时写《打印机诊断日志.txt》（`~/Library/Application Support/发票打印助手/`），
+  里面有这两条命令的原始输出。
+
+以后要解析 macOS 系统命令的输出，先确认它会不会被本地化。
+
 ## 每次打包自动跑的检查
 
 | 检查 | 在哪跑 | 测什么 |
 |---|---|---|
 | `tests/test_headless.py` | 打包前 | 购买方提取、Excel/WPS 图片提取、排版与隔离、字体 |
+| `tests/test_mac_printers.py` | 打包前 | 打印机枚举：中文 / 英文 / 没有队列 / 命令异常等各种输出（模拟） |
 | `tests/test_headless.py --ocr-bin …` | 打包前 | 用夹具发票实测 Vision OCR → 购买方全链路 |
 | `<App> --selftest` | 打包后 | 包内的依赖、模板、中文字体、OCR 工具是否真的能用 |
-| `<App> --smoke` | 打包后 | 真实启动界面走一遍：导入 → 识别 → 排版 → 预览/旋转 → 导出 PDF → 向虚拟打印机出单 |
+| 中文环境下列打印机 | 打包后 | 把 CUPS 切到中文：复现旧版一台都列不出，确认新版（源码和打好的 App）都能列出测试队列 |
+| `<App> --smoke` | 打包后 | 真实启动界面走一遍：导入 → 识别 → 排版 → 预览/旋转 → 导出 PDF → 打印机列表里有测试队列 → 向虚拟打印机出单 |
 
 夹具在 `tests/fixtures/`，全部是程序画的假发票（`python tests/make_fixtures.py` 重新生成），
 **不含任何真实报销数据**——仓库是公开的，不要把真实发票放进来。
@@ -63,11 +78,16 @@ Noto Sans SC（SIL OFL 授权，见同目录 `LICENSE-NotoSansSC.txt`），并�
 # 看依赖 / 字体 / OCR / 打印机是否正常，结果写在临时目录的《发票打印助手_自检.txt》
 "/Applications/发票打印助手.app/Contents/MacOS/发票打印助手" --selftest
 
+# 打印机列表是空的: 先看这台 Mac 自己有没有打印机(没有输出 = 还没添加, 去系统设置里加)
+lpstat -p
+
 # 某张发票识别不出购买方时：输出逐行 OCR 结果到图片旁边的《xxx.ocr.txt》
 "/Applications/发票打印助手.app/Contents/MacOS/发票打印助手" --ocr-debug /路径/发票.png
 ```
 
 `--ocr-debug` 的结果能分清是「OCR 没读对」还是「提取规则没覆盖到」。
+找不到打印机时程序会写《打印机诊断日志.txt》，在
+`~/Library/Application Support/发票打印助手/` 里。
 
 ## 已知限制
 

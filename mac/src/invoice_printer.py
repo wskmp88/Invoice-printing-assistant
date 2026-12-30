@@ -81,6 +81,26 @@ def _cups_tool(name):
     return shutil.which(name) or '/usr/bin/' + name
 
 
+def _cups_env():
+    """调 CUPS 命令行工具时的环境变量: 强制输出英文提示文字。
+
+    macOS 的 CUPS 工具按「系统语言」输出, 认的语言变量只有 LANG, 而且必须同时有
+    SOFTWARE 这个变量才生效。从访达/程序坞启动的程序里这两个变量都没有, 于是中文
+    系统下 `lpstat -p` 每行是「打印机 XXX 目前空闲。…」而不是「printer XXX is idle. …」
+    ——v4.3 及以前的 Mac 版只认英文行首, 结果一台打印机都列不出来(英文系统的打包机
+    上测不出来)。"""
+    env = dict(os.environ)
+    env.update(SOFTWARE='invoice-printer', LANG='C', LC_ALL='C', LC_MESSAGES='C')
+    return env
+
+
+def _cups_run(args, timeout=15):
+    """跑一个 CUPS 工具(英文输出), 返回 CompletedProcess; 出错直接抛给调用方"""
+    return subprocess.run([_cups_tool(args[0])] + list(args[1:]),
+                          capture_output=True, text=True, encoding='utf-8',
+                          errors='replace', timeout=timeout, env=_cups_env())
+
+
 def _dnd_log(msg):
     """拖放诊断日志: 记录注册/收包/解析全过程, 拖放无反应时供远程排查"""
     try:
@@ -131,7 +151,7 @@ def _clipboard_files():
     return out
 
 APP_TITLE = '发票打印助手'
-APP_VERSION = 'v4.3'
+APP_VERSION = 'v4.4'
 PRINT_DPI = 300    # 送打印机时页面渲染精度
 PDF_DPI = 200      # 导出 PDF 的精度(体积/清晰度折中)
 PREVIEW_DPI = 60   # 预览窗口精度
@@ -1223,6 +1243,16 @@ def _write_printer_diag(diag):
         pass
 
 
+def _no_printer_hint():
+    """一台打印机都没找到时的提示(状态栏与弹窗共用)。
+
+    Mac 上程序只能看到系统里已添加的打印机, 十有八九是还没添加, 所以先说这个"""
+    if IS_MAC:
+        return ('请先在系统设置的「打印机与扫描仪」里添加打印机, 再点「刷新」; '
+                '已添加仍找不到, 请把《打印机诊断日志.txt》发给软件开发者排查')
+    return '请把《打印机诊断日志.txt》发给软件开发者排查'
+
+
 # ---------------- winspool/GDI 常量与结构(纯 ctypes, 取代 pywin32) ----------------
 DMORIENT_PORTRAIT, DMORIENT_LANDSCAPE = 1, 2
 DMDUP_SIMPLEX, DMDUP_VERTICAL = 1, 2
@@ -1314,28 +1344,66 @@ def _winspool_enum_printers(diag, add):
             diag.append('EnumPrinters(%s) 异常: %r' % (label, e))
 
 
+def _mac_list_printers():
+    """macOS: 列出「系统设置 › 打印机与扫描仪」里的打印机(即 CUPS 队列)。
+
+    两条路取并集, 都不依赖系统界面语言:
+      ① lpstat -e: 每行一个队列名, 没有提示文字(首选)
+      ② lpstat -p: 行首是状态文字, 强制英文环境后再按 "printer " 解析(老系统没有 -e 时靠它)
+    一台都没有时写《打印机诊断日志.txt》(与 Windows 版同一位置)"""
+    diag = ['--- 打印机诊断(macOS) %s ---' % time.strftime('%Y-%m-%d %H:%M:%S')]
+    try:
+        u = os.uname()
+        diag.append('系统: %s %s %s' % (u.sysname, u.release, u.machine))
+    except Exception:
+        pass
+    out = []
+
+    def add(name):
+        name = (name or '').strip()
+        if name and name not in out:
+            out.append(name)
+            diag.append('  发现: %s' % name)
+
+    try:                                   # ① 只有队列名, 与界面语言无关
+        r = _cups_run(['lpstat', '-e'])
+        diag.append('$ lpstat -e 退出码 %s' % r.returncode)
+        if r.returncode == 0:
+            for ln in (r.stdout or '').splitlines():
+                ln = ln.strip()
+                if ln and ' ' not in ln:   # 队列名不含空格
+                    add(ln)
+        else:
+            diag.append('  不支持: %s' % (r.stderr or '').strip()[:200])
+    except Exception as e:
+        diag.append('lpstat -e 异常: %r' % e)
+    try:                                   # ② 强制英文后按 "printer " 解析
+        r = _cups_run(['lpstat', '-p'])
+        diag.append('$ lpstat -p 退出码 %s' % r.returncode)
+        for ln in (r.stdout or '').splitlines():
+            if not ln.startswith('printer '):
+                continue
+            # 行格式: printer <名称> is idle. ... / printer <名称> now printing x-1.
+            # 名称可能带空格: 按状态词截断, 而不是取第一个词
+            m = re.match(r'printer (.+?) (?:is|now|processing|disabled|'
+                         r'rejecting|stopped|aborted|pending|idle)\b', ln)
+            name = (m.group(1) if m else ln[8:].split()[0]).strip().rstrip(':')
+            add(name)
+        if not out:                       # 一台没认出来: 把原始输出留档, 看得出是什么语言/报错
+            for ln in (r.stdout or '').splitlines()[:10]:
+                diag.append('  原始输出: %s' % ln)
+    except Exception as e:
+        diag.append('lpstat -p 异常: %r' % e)
+    if not out:
+        diag.append('!! 未发现打印机 (「系统设置 › 打印机与扫描仪」里是否已添加?)')
+        _write_printer_diag(diag)
+    return out
+
+
 def list_printers():
     """枚举打印机: Win=打印 API 优先, 注册表兜底(全空时写诊断日志); mac=CUPS(lpstat)"""
     if IS_MAC:
-        out = []
-        try:
-            r = subprocess.run([_cups_tool('lpstat'), '-p'],
-                               capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=15)
-            for ln in (r.stdout or '').splitlines():
-                if not ln.startswith('printer '):
-                    continue
-                # 行格式: printer <名称> is idle. ... / printer <名称> now printing x-1.
-                # 名称可能带空格: 按状态词截断, 而不是取第一个词
-                m = re.match(r'printer (.+?) (?:is|now|processing|disabled|'
-                             r'rejecting|stopped|aborted|pending|idle)\b', ln)
-                name = (m.group(1) if m else ln[8:].split()[0])
-                name = name.strip().rstrip(':')
-                if name and name not in out:
-                    out.append(name)
-        except Exception:
-            pass
-        return out
+        return _mac_list_printers()
     diag = ['--- 打印机诊断 %s ---' % time.strftime('%Y-%m-%d %H:%M:%S')]
     out, seen = [], set()
 
@@ -1405,12 +1473,12 @@ def default_printer():
     """读系统默认打印机 (Win=ctypes, mac=CUPS)"""
     if IS_MAC:
         try:
-            r = subprocess.run([_cups_tool('lpstat'), '-d'],
-                               capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=15)
-            for ln in (r.stdout or '').splitlines():
-                if 'default destination' in ln:
-                    return ln.split(':', 1)[1].strip()
+            r = _cups_run(['lpstat', '-d'])
+            # 英文 "system default destination: X"; 中文 "系统默认目标：X"。
+            # 没有默认打印机时输出里没有冒号 -> 返回空
+            m = re.search(r'[:：]\s*(\S+)\s*$', (r.stdout or '').strip())
+            if m:
+                return m.group(1)
         except Exception:
             pass
         return ''
@@ -1431,9 +1499,7 @@ def printer_supports_duplex(printer):
     if IS_MAC:
         # CUPS: 看队列的选项表里有没有双面(sides)。查得到选项表但没有双面 = 不支持
         try:
-            r = subprocess.run([_cups_tool('lpoptions'), '-p', printer, '-l'],
-                               capture_output=True, text=True, encoding='utf-8',
-                               errors='replace', timeout=15)
+            r = _cups_run(['lpoptions', '-p', printer, '-l'])
             listed = (r.stdout or '').strip()
             if listed:
                 for ln in listed.splitlines():
@@ -1995,6 +2061,122 @@ class PagePreviewWindow(tk.Toplevel):
             pass
 
 
+# ------------------------------------------------- 窗口落位(高分屏 / 小屏适配)
+
+DEFAULT_WIN = (1360, 800)        # 100% 缩放下的默认客户区, 实际再乘 App.scale
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [('cbSize', ctypes.c_ulong), ('rcMonitor', _RECT),
+                ('rcWork', _RECT), ('dwFlags', ctypes.c_ulong)]
+
+
+def _window_outer_rect(root):
+    """窗口外框(含标题栏、边框)在屏幕上的矩形 (左, 上, 右, 下), 物理像素;
+    窗口隐藏(withdraw)时也量得到; 非 Windows 或量不到返回 None"""
+    if not IS_WIN:
+        return None
+    try:
+        u32 = ctypes.windll.user32
+        u32.GetParent.restype = ctypes.c_void_p
+        u32.GetParent.argtypes = [ctypes.c_void_p]
+        u32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+        r = _RECT()
+        if not u32.GetWindowRect(u32.GetParent(root.winfo_id()),
+                                 ctypes.byref(r)):
+            return None
+        return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        return None
+
+
+def _work_areas():
+    """各显示器的工作区(物理像素, 已去掉任务栏) [(左, 上, 右, 下)], 主屏排最前。
+    非 Windows 或取不到时返回 []"""
+    if not IS_WIN:
+        return []
+    try:
+        u32 = ctypes.windll.user32
+        out = []
+
+        def cb(hmon, _hdc, _rc, _data):
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                w = mi.rcWork
+                out.append((int(w.left), int(w.top), int(w.right),
+                            int(w.bottom), int(mi.dwFlags) & 1))
+            return 1
+
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_void_p)
+        u32.EnumDisplayMonitors.restype = ctypes.c_int
+        u32.EnumDisplayMonitors.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                            enum_proc, ctypes.c_void_p]
+        if not u32.EnumDisplayMonitors(None, None, enum_proc(cb), None):
+            return []
+        out.sort(key=lambda a: not a[4])           # 主屏(MONITORINFOF_PRIMARY)在前
+        return [a[:4] for a in out]
+    except Exception:
+        return []
+
+
+def _work_area_at(x, y):
+    """点 (x, y) 所在显示器的工作区 (左, 上, 右, 下); 该点不在任何显示器上返回 None"""
+    if not IS_WIN:
+        return None
+    try:
+        u32 = ctypes.windll.user32
+        u32.MonitorFromPoint.restype = ctypes.c_void_p
+        u32.MonitorFromPoint.argtypes = [_POINTL, ctypes.c_ulong]
+        u32.GetMonitorInfoW.restype = ctypes.c_int
+        u32.GetMonitorInfoW.argtypes = [ctypes.c_void_p,
+                                        ctypes.POINTER(_MONITORINFO)]
+        hmon = u32.MonitorFromPoint(_POINTL(int(x), int(y)), 0)   # 不在任何屏上则 NULL
+        if not hmon:
+            return None
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        w = mi.rcWork
+        return (int(w.left), int(w.top), int(w.right), int(w.bottom))
+    except Exception:
+        return None
+
+
+def _display_info(tkwin):
+    """显示缩放与屏幕信息(物理像素), 写进自检报告用: 高分屏显示不全时, 同事发回报告
+    就知道那台电脑的缩放比例和可用区域"""
+    dpi = tkwin.winfo_fpixels('1i')
+    areas = _work_areas()
+    return '显示缩放: %d%% (%d DPI), 主屏 %dx%d%s' % (
+        round(dpi * 100.0 / 96.0), round(dpi),
+        tkwin.winfo_screenwidth(), tkwin.winfo_screenheight(),
+        (', 可用区域 %dx%d' % (areas[0][2] - areas[0][0],
+                              areas[0][3] - areas[0][1]))
+        if areas else '')
+
+
+def _parse_geometry(g):
+    """'宽x高+X+Y' -> (宽, 高, X, Y); 格式不对返回 None。
+    注意负坐标时 Tk 写成 '+-36'(如最大化时的 '宽x高+-8+-8'), 要认得"""
+    m = re.match(r'^\s*(\d+)x(\d+)(\+?-?\d+)(\+?-?\d+)\s*$', str(g or ''))
+    if not m:
+        return None
+
+    def num(s):
+        return int(s[1:] if s.startswith('+') else s)
+    return (int(m.group(1)), int(m.group(2)),
+            num(m.group(3)), num(m.group(4)))
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -2004,8 +2186,13 @@ class App:
             self.scale = max(1.0, root.winfo_fpixels('1i') / 96.0)
         except Exception:
             self.scale = 1.0
-        root.geometry('%dx%d' % (int(1360 * self.scale),
-                                 int(800 * self.scale)))
+        self._saved_geometry = None      # settings.json 里记住的窗口几何(落位时校验)
+        # 建界面、量尺寸期间先不显示窗口: 否则会先按默认尺寸闪一下再挪到位
+        self._hidden_for_layout = str(root.state()) != 'withdrawn'
+        if self._hidden_for_layout:
+            root.withdraw()
+        root.geometry('%dx%d' % (int(DEFAULT_WIN[0] * self.scale),
+                                 int(DEFAULT_WIN[1] * self.scale)))
         style = ttk.Style()
         try:
             style.theme_use('vista')
@@ -2065,6 +2252,12 @@ class App:
         self.refresh_printers()
         self.refresh_summary()
         root.protocol('WM_DELETE_WINDOW', self.on_close)
+        # 布局真正算完之后才能量: 底部区内容需要多高、窗口边框+标题栏占多少
+        root.update_idletasks()
+        self._fit_bottom_height()
+        self._place_window()
+        if self._hidden_for_layout:
+            root.deiconify()
 
     # ---------------- 界面搭建
 
@@ -2111,8 +2304,9 @@ class App:
         self.tree = ttk.Treeview(left, columns=cols, show='tree headings')
         self.tree.heading('#0', text='订单 / 图片 (点行勾选 · 点信息列预览)')
         self.tree.heading('info', text='信息')
-        self.tree.column('#0', width=480, stretch=False)
-        self.tree.column('info', width=230, stretch=False)
+        self.tree.column('#0', width=int(480 * self.scale), stretch=False)
+        # 信息列是固定宽: 必须随缩放放大, 否则高 DPI 下购买方名称只显示得下七八个字
+        self.tree.column('info', width=int(230 * self.scale), stretch=False)
         vs = ttk.Scrollbar(left, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=vs.set)
         self.tree.pack(side='left', fill='both', expand=True,
@@ -2148,6 +2342,7 @@ class App:
         bottom = ttk.Frame(self.root, height=128)
         bottom.pack(fill='x', padx=8, pady=(0, 4))
         bottom.pack_propagate(False)
+        self.bottom = bottom
 
         self.bottom_left = ttk.Frame(bottom)
         self.bottom_left.place(relx=0, rely=0, relwidth=0.62, relheight=1.0,
@@ -2211,6 +2406,9 @@ class App:
                                 relheight=1.0)
         pf2 = ttk.Labelframe(self.bottom_right, text='打印')
         pf2.pack(fill='both', expand=True)
+        # 底部区的高度由这两个面板的内容决定(见 _fit_bottom_height), 不能写死:
+        # 字体随系统缩放变大而高度不变的话, 最后一行(开始打印等按钮)会被裁掉
+        self._bottom_boxes = (sf, pf2)
         prow = ttk.Frame(pf2)
         prow.pack(fill='x', padx=6, pady=3)
         ttk.Label(prow, text='打印机:').pack(side='left')
@@ -2996,8 +3194,10 @@ class App:
 
     def on_tree_motion(self, e):
         if getattr(self, '_col_resize', None) == '#0':
-            # 拖动表头分隔线: 调整“订单/图片”列宽(信息列跟随)
-            self.tree.column('#0', width=max(280, min(1000, int(e.x))))
+            # 拖动表头分隔线: 调整“订单/图片”列宽(信息列跟随); 上下限随缩放放大
+            self.tree.column('#0', width=max(int(280 * self.scale),
+                                             min(int(1000 * self.scale),
+                                                 int(e.x))))
             return
         # 悬停到列分隔线附近时提示可拖动
         try:
@@ -3127,7 +3327,91 @@ class App:
         put(self.rotate_var, 'autorotate', bool)
         g = s.get('geometry')
         if g and 'x' in g:
-            self.root.geometry(g)
+            self._saved_geometry = str(g)   # 怎么落位由 _place_window 统一决定(要校验)
+
+    # ---------------- 界面自适应(高分屏 / 小屏)
+
+    def _fit_bottom_height(self):
+        """底部「排版设置 / 打印」通栏的高度 = 两个面板内容实际需要的最大值
+        (不少于 128: 100% 缩放下和原来一模一样)。写死 128 时系统缩放一放大,
+        字体和控件跟着变大而高度不变, 最后一行就被挤掉: 125% 起按钮下部被裁,
+        175% 以上「预览排版 / 导出 PDF / 开始打印」整行看不见(窗口拉多大都没用)。"""
+        try:
+            need = 0
+            for box in self._bottom_boxes:
+                need = max(need, box.winfo_reqheight())
+            self.bottom.configure(height=max(128, int(need)))
+        except Exception:
+            pass
+
+    def _place_window(self):
+        """决定窗口最终的位置和大小(界面建完、布局算完后调用)。
+        - 记住的窗口几何, 标题栏还有一部分在显示器上 -> 沿用
+        - 否则(首次运行 / 记的是已拔掉的显示器 / 旧版在最大化状态下记下的全屏尺寸)
+          -> 1360x800 x 缩放, 在主屏工作区内居中
+        两种情况都把整窗(含标题栏)夹进那台显示器的工作区, 右侧和底部不再跑出屏幕。"""
+        root = self.root
+        w = int(DEFAULT_WIN[0] * self.scale)
+        h = int(DEFAULT_WIN[1] * self.scale)
+        if not IS_WIN:
+            # mac: 记住的窗口位置和大小照旧恢复(与 v4.3 一致);
+            # 出屏 / 换了显示器的校验目前只做了 Windows
+            g = _parse_geometry(self._saved_geometry)
+            if g:
+                root.geometry('%dx%d+%d+%d' % g)
+            return
+        try:
+            # 窗口此刻是隐藏的: 先用一个小尺寸摆一次, 实测边框 + 标题栏占掉多少。
+            # 用小尺寸是因为系统的窗口尺寸上限约等于屏幕大小, 默认窗口在小屏上会先被
+            # 夹掉、量不准; 客户区就是刚请求的尺寸, 不读 winfo_width/height
+            # (窗口显示过再隐藏时那两个值不刷新)
+            root.geometry('200x150+0+0')
+            root.update_idletasks()
+            outer = _window_outer_rect(root)
+            bw = (outer[2] - outer[0]) - 200 if outer else -1   # 左右边框合计
+            bh = (outer[3] - outer[1]) - 150 if outer else -1   # 标题栏+上下边框
+            if bw < 0 or bh < 0:
+                root.geometry('%dx%d' % (w, h))      # 量不到: 维持原样
+                return
+            area = None
+            g = _parse_geometry(self._saved_geometry)
+            if g:
+                gw, gh, gx, gy = g
+                # 标题栏上取几个点, 哪个点落在显示器上就算那台屏的窗口
+                for frac in (0.5, 0.02, 0.25, 0.75, 0.98):
+                    a = _work_area_at(gx + int((gw + bw) * frac),
+                                      gy + bh // 2)
+                    if a:
+                        break
+                # 尺寸正好铺满工作区 = 旧版在最大化状态下记下的, 不沿用
+                if a and not (gw >= (a[2] - a[0]) - bw - 4 and
+                              gh >= (a[3] - a[1]) - bh - 4):
+                    w, h, x, y, area = gw, gh, gx, gy, a
+            if area is None:
+                areas = _work_areas()
+                area = areas[0] if areas else \
+                    (0, 0, root.winfo_screenwidth(), root.winfo_screenheight())
+                x = area[0] + max(0, ((area[2] - area[0]) - w - bw) // 2)
+                y = area[1] + max(0, ((area[3] - area[1]) - h - bh) // 2)
+            w = min(w, (area[2] - area[0]) - bw)
+            h = min(h, (area[3] - area[1]) - bh)
+            x = min(max(x, area[0]), area[2] - w - bw)
+            y = min(max(y, area[1]), area[3] - h - bh)
+            root.geometry('%dx%d+%d+%d' % (w, h, x, y))
+        except Exception:
+            root.geometry('%dx%d' % (w, h))
+
+    def _geometry_to_save(self):
+        """要记进 settings 的窗口几何。最大化时 winfo_geometry() 给的是铺满屏幕的
+        尺寸, 记下来下次启动会变成一个'看着像最大化、点还原又没用'的普通窗口,
+        所以最大化/最小化状态下不记, 沿用上次记下的"""
+        if str(self.root.state()) in ('zoomed', 'iconic'):
+            try:
+                with open(SETTINGS_FILE, encoding='utf-8') as f:
+                    return json.load(f).get('geometry') or ''
+            except Exception:
+                return ''
+        return self.root.winfo_geometry()
 
     def on_close(self):
         try:
@@ -3142,7 +3426,7 @@ class App:
                      printer=self.printer_var.get(),
                      direction=self.direction_var.get(),
                      autorotate=bool(self.rotate_var.get()),
-                     geometry=self.root.winfo_geometry())
+                     geometry=self._geometry_to_save())
             with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
                 json.dump(s, f, ensure_ascii=False, indent=1)
         except Exception:
@@ -3177,8 +3461,7 @@ class App:
         ps = list_printers()
         self.printer_cb['values'] = ps
         if not ps:
-            self._status('未发现打印机: 请把《打印机诊断日志.txt》'
-                         '发给软件开发者排查')
+            self._status('未发现打印机: ' + _no_printer_hint())
             return
         if self.printer_var.get() in ps:
             return  # 保留上次使用(设置里记忆)的打印机
@@ -3265,7 +3548,8 @@ class App:
         self._wait_ocr_done()
         printer = self.printer_var.get()
         if not printer:
-            messagebox.showwarning('提示', '未找到可用打印机。')
+            messagebox.showwarning('提示', '未找到可用打印机。' + (
+                '\n\n' + _no_printer_hint() if IS_MAC else ''))
             return
         opts = self.current_opts()
         plans = plan_pages(items, opts)
@@ -3463,8 +3747,16 @@ def run_selftest():
         r = TkinterDnD.Tk()
         r.withdraw()
         r.drop_target_register(DND_FILES)
+        disp = ''
+        if IS_WIN:   # 高分屏问题远程排查用: 同事发回自检结果就知道那台电脑的缩放和屏幕
+            try:
+                disp = _display_info(r)
+            except Exception as e:
+                disp = '显示缩放: 读取不到(%s)' % e
         r.destroy()
         lines.append('tkinterdnd2 OK')
+        if disp:
+            lines.append(disp)
     except Exception as e:
         lines.append('tkinterdnd2 FAIL: %s' % e)
     try:   # 内置备用金报销模版
@@ -3561,11 +3853,19 @@ def run_smoke():
     def start_app():
         S['app'] = App(root)
         pump(0.5)
-        return '%s, 窗口 %sx%s, 拖放已注册到 %d 个控件%s' % (
+        app = S['app']
+        b, btn = app.bottom, app.print_btn
+        shown = (btn.winfo_ismapped() and btn.winfo_height() > 1 and
+                 btn.winfo_rooty() + btn.winfo_height() <=
+                 b.winfo_rooty() + b.winfo_height())
+        return '%s, 窗口 %sx%s, 拖放已注册到 %d 个控件%s, 缩放 %.0f%%, 底部设置区 %dpx(内容需要 %d), 开始打印按钮%s' % (
             '拖放组件已加载' if HAS_DND else '无拖放组件',
             root.winfo_width(), root.winfo_height(), S['app']._dnd_stat[0],
             '' if not S['app']._dnd_stat[1]
-            else '(%d 个失败)' % S['app']._dnd_stat[1])
+            else '(%d 个失败)' % S['app']._dnd_stat[1],
+            app.scale * 100, b.winfo_height(),
+            max(x.winfo_reqheight() for x in app._bottom_boxes),
+            '完整可见' if shown else '被裁')
 
     def do_import():
         app = S['app']
@@ -3692,9 +3992,26 @@ def run_smoke():
             raise AssertionError('导出的 PDF 是空的')
         return '%d 页, %d 字节' % (len(pages), size)
 
+    def do_geometry():
+        """记住的窗口位置和大小要能恢复(v4.3 就有的行为, v4.4 改窗口落位时不能丢)"""
+        app = S['app']
+        app._saved_geometry = '1200x700+40+60'
+        app._place_window()
+        pump(0.3)
+        got = root.winfo_geometry()
+        assert got == '1200x700+40+60', '期望恢复成 1200x700+40+60, 实际 %s' % got
+        app._saved_geometry = None              # 没有记录: 回默认落位
+        app._place_window()
+        pump(0.3)
+        return '恢复为 %s; 没有记录时 %s' % (got, root.winfo_geometry())
+
     def do_printers():
         ps = list_printers()
         dp = default_printer()
+        want = os.environ.get('FP_SMOKE_PRINTER') if IS_MAC else ''
+        if want:
+            # 指定了测试队列就必须列出来: 「中文系统下打印机列表为空」(v4.3 的 mac 版)靠这条守住
+            assert want in ps, '打印机列表里没有测试队列 %s (列出的是 %s)' % (want, ps)
         return '%d 台%s' % (len(ps), ('; 默认: ' + dp) if dp else '')
 
     def do_print():
@@ -3721,6 +4038,7 @@ def run_smoke():
                              ('图片预览/大图', do_lightbox),
                              ('排版预览/手动旋转', do_pagepreview),
                              ('导出 PDF', do_pdf),
+                             ('窗口位置记忆', do_geometry),
                              ('打印机列表', do_printers),
                              ('打印(测试队列)', do_print)):
                 ok = step(name, fn) and ok
