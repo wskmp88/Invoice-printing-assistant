@@ -86,9 +86,9 @@ def _cups_env():
 
     macOS 的 CUPS 工具按「系统语言」输出, 认的语言变量只有 LANG, 而且必须同时有
     SOFTWARE 这个变量才生效。从访达/程序坞启动的程序里这两个变量都没有, 于是中文
-    系统下 `lpstat -p` 每行是「打印机 XXX 目前空闲。…」而不是「printer XXX is idle. …」
-    ——v4.3 及以前的 Mac 版只认英文行首, 结果一台打印机都列不出来(英文系统的打包机
-    上测不出来)。"""
+    系统下 `lpstat -p` 每行是「打印机XXX闲置，启用时间始于…」(措辞随系统版本不同,
+    名称前后连空格都没有)而不是「printer XXX is idle. …」——v4.3 及以前的 Mac 版只认
+    英文行首, 结果一台打印机都列不出来(英文系统的打包机上测不出来)。"""
     env = dict(os.environ)
     env.update(SOFTWARE='invoice-printer', LANG='C', LC_ALL='C', LC_MESSAGES='C')
     return env
@@ -1474,7 +1474,8 @@ def default_printer():
     if IS_MAC:
         try:
             r = _cups_run(['lpstat', '-d'])
-            # 英文 "system default destination: X"; 中文 "系统默认目标：X"。
+            # 英文 "system default destination: X"。中文的标签各版本不同(macOS 15 上
+            # 没有默认打印机时是「无系统默认目的位置」), 所以不看标签, 只取冒号后面那段;
             # 没有默认打印机时输出里没有冒号 -> 返回空
             m = re.search(r'[:：]\s*(\S+)\s*$', (r.stdout or '').strip())
             if m:

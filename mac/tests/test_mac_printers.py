@@ -2,8 +2,9 @@
 """Mac 版打印机枚举测试 —— 在 Windows 上跑, 把 CUPS 工具的输出模拟出来(macOS 上同样能跑)。
 
 背景(2026-12-30): 同事的 Intel Mac 装上 mac 版后"找不到打印机"。macOS 的 CUPS 工具
-按系统语言输出, 中文系统下 `lpstat -p` 每行是
-    打印机 EPSON_L6490 目前空闲。从 Thu 01 Jan 1970 08:00:00 AM CST 开始启用
+按系统语言输出, 中文系统下 `lpstat -p` 每行是(两种句式都见过, 措辞随系统版本变):
+    打印机FPTestQueue闲置，启用时间始于Wed Dec 30 10:52:03 2026      <- macOS 15 实测
+    打印机 EPSON_L6490 目前空闲。从 Thu 01 Jan 1970 … 开始启用          <- CUPS 简体中文语言包
 而 v4.3 及以前只认 "printer " 开头的英文行 -> 一台都列不出来; 而且 Mac 版当时不写
 诊断日志, 状态栏却让人去发《打印机诊断日志.txt》。打包机是英文系统, 所以一直没测出来。
 
@@ -12,6 +13,7 @@
 真实 macOS 上的验证见 h5门户/.github/workflows/build-mac.yml。"""
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -41,10 +43,10 @@ class R:
         self.stdout, self.stderr, self.returncode = stdout, stderr, rc
 
 
-# CUPS 简体中文语言包里这两句的原文
-ZH = ('打印机 EPSON_L6490 目前空闲。从 Thu 01 Jan 1970 08:00:00 AM CST 开始启用\n'
-      '打印机 Canon_MG3600 正在打印 Canon_MG3600-12。从 Thu 01 Jan 1970 08:00:00 '
-      'AM CST 开始启用\n')
+# 中文输出: 第一行照 macOS 15 实测的句式(名称前后连空格都没有), 第二行取 CUPS 自带的
+# 简体中文语言包里的句式
+ZH = ('打印机EPSON_L6490闲置，启用时间始于Wed Dec 30 10:52:03 2026\n'
+      '打印机 Canon_MG3600 目前空闲。从 Thu 01 Jan 1970 08:00:00 AM CST 开始启用\n')
 EN = ('printer EPSON_L6490 is idle.  enabled since Thu 01 Jan 1970 08:00:00 AM CST\n'
       'printer Canon_MG3600 now printing Canon_MG3600-12.  enabled since Thu 01 Jan '
       '1970 08:00:00 AM CST\n')
@@ -88,17 +90,25 @@ try:
             continue
         old.append(ln)
     check(old == [], '中文输出里没有 "printer " 开头的行 -> 旧代码列表为空')
+    po_style = re.match(r'打印机 (.+?) 目前空闲', ZH.splitlines()[1])
+    check(bool(po_style) and not re.match(r'打印机 (.+?) 目前空闲', ZH.splitlines()[0]),
+          '就算照着语言包写中文解析也不行: 实测句式里名称和「打印机」之间没有空格 -> '
+          '所以修复不碰提示文字, 改用 lpstat -e + 强制英文')
 
     print('1. 中文系统的 Mac(同事的场景): 两台打印机都能列出, 不写诊断日志')
     SCEN.clear()
     SCEN[('lpstat', '-e')] = R('EPSON_L6490\nCanon_MG3600\n')
     SCEN[('lpstat', '-p')] = lp_p
-    SCEN[('lpstat', '-d')] = R('系统默认目标：EPSON_L6490\n')
+    SCEN[('lpstat', '-d')] = R('系统默认目的位置：EPSON_L6490\n')
     check(ip.list_printers() == ['EPSON_L6490', 'Canon_MG3600'],
           'list_printers -> %s' % ip.list_printers())
     check(not os.path.exists(diag_file), '找到打印机时不写诊断日志')
     check(ip.default_printer() == 'EPSON_L6490',
-          'default_printer 认中文的「系统默认目标：X」-> %r' % ip.default_printer())
+          'default_printer 不看中文标签怎么写, 冒号后面就是名字 -> %r'
+          % ip.default_printer())
+    SCEN[('lpstat', '-d')] = R('系统默认目标：EPSON_L6490\n')
+    check(ip.default_printer() == 'EPSON_L6490',
+          '语言包里的另一种标签写法 -> %r' % ip.default_printer())
 
     print('2. 每次 CUPS 调用都强制英文环境(SOFTWARE + LANG=C), 其余环境变量保留')
     ok_env = True
@@ -144,7 +154,7 @@ try:
     SCEN[('lpstat', '-p')] = lambda forced: R(ZH)
     check(ip.list_printers() == [], '列不出 -> %s' % ip.list_printers())
     txt = open(diag_file, encoding='utf-8').read() if os.path.exists(diag_file) else ''
-    check('原始输出: 打印机 EPSON_L6490 目前空闲' in txt, '诊断日志里有 lpstat 的原始输出')
+    check('原始输出: ' + ZH.splitlines()[0] in txt, '诊断日志里有 lpstat 的原始输出')
     check('未发现打印机' in txt and '打印机诊断(macOS)' in txt, '诊断日志有结论行')
 
     print('6. 这台 Mac 确实没添加打印机 -> 写诊断日志')
@@ -157,6 +167,9 @@ try:
     check(ip.list_printers() == [], '列表为空')
     check(os.path.exists(diag_file), '写了诊断日志')
     check(ip.default_printer() == '', '没有默认打印机 -> %r' % ip.default_printer())
+    SCEN[('lpstat', '-d')] = R('无系统默认目的位置\n')
+    check(ip.default_printer() == '', '中文的「没有默认打印机」(macOS 15 实测原文) -> %r'
+          % ip.default_printer())
 
     print('7. CUPS 工具缺失 / 超时: 不崩溃, 写诊断日志')
     if os.path.exists(diag_file):

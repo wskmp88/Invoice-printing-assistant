@@ -180,7 +180,8 @@ jobs:
           FP_SMOKE_PRINTER: ${{ steps.cups.outputs.printer }}
         run: |
           # 背景: macOS 的 CUPS 工具按系统语言输出提示文字。中文系统下 lpstat -p 每行是
-          # 「打印机 XXX 目前空闲。…」, v4.3 及以前只认 "printer " 开头的英文行 -> 一台都列不出。
+          # 「打印机XXX闲置，启用时间始于…」(macOS 15 实测; 措辞随系统版本变, 名称前后连
+          # 空格都没有), v4.3 及以前只认 "printer " 开头的英文行 -> 一台都列不出。
           # GitHub 的 Mac 是英文系统; CUPS 在环境里同时有 SOFTWARE 和 LANG 时才采用 LANG,
           # 照此把 CUPS 切到中文来复现。
           Q="$FP_SMOKE_PRINTER"
@@ -191,6 +192,11 @@ jobs:
           ( env $ZH lpstat -p -d 2>&1 || true ) | tee "mac/report-lpstat-zh-${{ matrix.arch }}.txt"
           echo "--- 中文环境: lpstat -e (只出队列名, 不随语言变) ---"
           ( env $ZH lpstat -e 2>&1 || true ) | head -n 5
+          echo "--- 兜底用的强制英文环境(SOFTWARE + LANG=C): lpstat -p ---"
+          ( env SOFTWARE=1 LANG=C lpstat -p 2>&1 || true ) | tee -a "mac/report-lpstat-zh-${{ matrix.arch }}.txt"
+          if [ -n "$Q" ] && ! env SOFTWARE=1 LANG=C lpstat -p 2>/dev/null | grep -q "^printer $Q "; then
+            echo "::warning::强制英文在这台系统上没生效(老系统没有 lpstat -e 时会靠它, 需要人工看一眼)"
+          fi
           if [ -z "$Q" ]; then
             echo "::warning::没有测试队列, 只看上面的输出"
             exit 0
